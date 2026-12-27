@@ -27,6 +27,7 @@ use std::fs::File;
 use std::io::ErrorKind;
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{Context, bail};
 use protium::catalog::{Catalog, schema_hash};
@@ -480,6 +481,22 @@ pub fn write_output(
     output.commit()
 }
 
+/// The temporary files of all outputs, for [`delete_temporary_files`].
+static TEMPORARY_FILES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Delete what is not complete. A panic ends the program without dropping its [`Output`]s.
+pub fn delete_temporary_files() {
+    if let Ok(files) = TEMPORARY_FILES.try_lock() {
+        for file in files.iter() {
+            let _ = std::fs::remove_file(file);
+            // `COPY` writes a large result under this name first.
+            let mut part = file.clone().into_os_string();
+            part.push("#1");
+            let _ = std::fs::remove_file(part);
+        }
+    }
+}
+
 /// A file that is written under a temporary name next to its own, and moved there by
 /// [`Output::commit`]. Without that, the temporary file is deleted.
 pub struct Output {
@@ -502,6 +519,9 @@ impl Output {
             let process = std::process::id();
             target.with_file_name(format!(".protium-{}-{process}.tmp", &hash[..16]))
         });
+        if let Ok(mut files) = TEMPORARY_FILES.lock() {
+            files.extend(temporary.clone());
+        }
         Self {
             path: path.to_owned(),
             target,

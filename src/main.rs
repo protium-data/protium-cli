@@ -425,6 +425,15 @@ enum CatalogOp {
 // ---------------------------------------------------------------------------
 
 fn main() {
+    // The release program ends at once after a panic. Without this it would look like a crash,
+    // with a core file, and leave temporary files.
+    let print = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        print(panic);
+        cli::convert::delete_temporary_files();
+        std::process::exit(101);
+    }));
+
     let cli = Cli::parse();
     let result = match cli.command {
         Commands::Convert(args) => parse_delimiter(&args.delimiter).and_then(|delim| {

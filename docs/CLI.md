@@ -28,6 +28,43 @@ The tests of the project run the examples of this guide, so they show what the p
 
 ## Install
 
+<!-- For the first release with archives: delete this line, and the arrow below.
+
+Every [release](https://github.com/protium-data/protium/releases) has the program for these systems:
+
+| System | Archive |
+|---|---|
+| Linux on x86-64 | `protium-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux on ARM | `protium-aarch64-unknown-linux-gnu.tar.gz` |
+| macOS on Apple's CPUs | `protium-aarch64-apple-darwin.tar.gz` |
+| macOS on Intel's CPUs | `protium-x86_64-apple-darwin.tar.gz` |
+
+```bash
+archive=protium-x86_64-unknown-linux-gnu.tar.gz
+curl -LO https://github.com/protium-data/protium/releases/latest/download/$archive
+tar -xzf $archive
+mv ${archive%.tar.gz}/protium ~/.local/bin/     # or to another folder of your PATH
+```
+
+The programs for x86-64 run on every CPU. Your own [build for AVX2](#faster-builds-for-x86-64) can be
+a little faster. Linux needs glibc 2.28 from 2018 or later, which Debian 10, Ubuntu 20.04 and RHEL 8
+have, but not Alpine. macOS must be 11 or later. It stops the program if a browser has downloaded
+it, because it is not registered with Apple: `xattr -d com.apple.quarantine protium` allows it.
+
+You can check a download with its checksum, and that GitHub has built it from this repository:
+
+```bash
+curl -LO https://github.com/protium-data/protium/releases/latest/download/$archive.sha256
+sha256sum -c $archive.sha256                    # on macOS: shasum -a 256 -c
+gh attestation verify $archive -R protium-data/protium
+```
+
+If you have [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), `cargo binstall protium`
+does the same as the first four commands.
+
+### From the source code
+
+-->
 ```bash
 cargo install protium --locked --features cli,datafusion
 ```

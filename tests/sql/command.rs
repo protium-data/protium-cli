@@ -755,6 +755,24 @@ fn copy_replaces_a_file_only_with_a_complete_one() {
     assert_eq!(fs::read_dir(dir.join("several.csv")).unwrap().count(), 2);
 }
 
+/// After a panic the program ends at once, but not as a crash, and without a temporary file.
+#[test]
+fn a_panic_leaves_no_temporary_file() {
+    let dir = TempDir::new().unwrap();
+    copy_to_named(&write_id_file(3), &dir, "t.protium");
+    let old = dir.path().join("old.csv");
+    fs::write(&old, "old").unwrap();
+    // DataFusion 56 panics for this number. If it gets an error instead, find another query.
+    let median = "approx_percentile_cont(id, 0.5, 9223372036854775807)";
+    let query = format!("COPY (SELECT {median} FROM t) TO 'old.csv'");
+    let mut command = protium_cmd();
+    command.current_dir(&dir).args(["sql", &query, "t.protium"]);
+    let panicked = predicate::str::contains("panicked at");
+    command.assert().code(101).stderr(panicked);
+    assert_eq!(fs::read_to_string(&old).unwrap(), "old");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+}
+
 /// A query can read several files.
 #[test]
 fn sql_names_the_damaged_file() {

@@ -718,6 +718,11 @@ fn convert_column(
     }
     Ok(match (column, from, to) {
         (column, T::Primitive { data_type: a }, T::Primitive { data_type: b }) if a == b => column,
+        (
+            LogicalColumn::Primitive(values),
+            T::Primitive { data_type: a },
+            T::Primitive { data_type: b },
+        ) if a.is_float() => LogicalColumn::Primitive(convert_floats(values, *b)?),
         (column, T::Bool, T::Bool)
         | (column, T::Utf8, T::Utf8)
         | (column, T::Binary, T::Binary) => column,
@@ -738,6 +743,9 @@ fn convert_column(
                 scale: s,
             },
         ) if scale == s && precision <= p => column,
+        (_, T::Datetime { timezone: a, .. }, T::Datetime { timezone: b, .. }) if a != b => {
+            bail!("cannot change the time zone from {a:?} to {b:?}")
+        }
         (column, T::Datetime { unit: a, .. }, T::Datetime { unit: b, .. })
         | (column, T::Time { unit: a }, T::Time { unit: b })
         | (column, T::Duration { unit: a }, T::Duration { unit: b })
@@ -912,6 +920,54 @@ fn convert_column(
             strings_to_logical_column(&strings, to, &[])?
         }
     })
+}
+
+/// The shortest text for a float may give a different number in another type.
+fn convert_floats(values: ColumnData, to: DataType) -> anyhow::Result<ColumnData> {
+    fn cast(values: impl Iterator<Item = f64>, to: DataType) -> anyhow::Result<ColumnData> {
+        macro_rules! convert {
+            ($variant:ident, $cast:expr) => {{
+                let converted = values.enumerate().map(|(row, x)| {
+                    ($cast)(x).with_context(|| format!("row {row}: {x} does not fit {to:?}"))
+                });
+                ColumnData::$variant(converted.collect::<anyhow::Result<_>>()?)
+            }};
+        }
+        // The intermediate i128 is wider than every integer column. Even a saturating
+        // float cast outside its range will fail the checked conversion to the target.
+        fn integer<T: TryFrom<i128>>(x: f64) -> Option<T> {
+            if x.fract() != 0.0 {
+                return None;
+            }
+            T::try_from(x as i128).ok()
+        }
+        Ok(match to {
+            DataType::I8 => convert!(I8, integer),
+            DataType::I16 => convert!(I16, integer),
+            DataType::I32 => convert!(I32, integer),
+            DataType::I64 => convert!(I64, integer),
+            DataType::U8 => convert!(U8, integer),
+            DataType::U16 => convert!(U16, integer),
+            DataType::U32 => convert!(U32, integer),
+            DataType::U64 => convert!(U64, integer),
+            DataType::F16 => convert!(F16, |x: f64| {
+                let y = f16::from_f64(x);
+                (x.is_nan() || f64::from(y) == x).then_some(y)
+            }),
+            DataType::F32 => convert!(F32, |x: f64| {
+                let y = x as f32;
+                (x.is_nan() || f64::from(y) == x).then_some(y)
+            }),
+            DataType::F64 => ColumnData::F64(values.collect()),
+            DataType::Bytes => bail!("cannot convert a float to bytes"),
+        })
+    }
+    match values {
+        ColumnData::F16(v) => cast(v.into_iter().map(f64::from), to),
+        ColumnData::F32(v) => cast(v.into_iter().map(f64::from), to),
+        ColumnData::F64(v) => cast(v.into_iter(), to),
+        _ => bail!("expected a floating-point column"),
+    }
 }
 
 /// The same times in another unit. An error if they do not fit it.

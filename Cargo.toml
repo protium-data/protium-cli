@@ -20,8 +20,8 @@ default = ["sql"]
 sql = ["dep:protium-datafusion", "dep:datafusion", "dep:tokio", "dep:url"]
 
 [dependencies]
-protium = { git = "https://github.com/protium-data/protium.git", rev = "74c6b225ceb16d50dd12a937eb066312b1e45c1d", version = "0.1.0", features = ["schema-avro", "schema-csv", "schema-json", "schema-parquet", "schema-asn1"] }
-protium-datafusion = { git = "https://github.com/protium-data/protium-datafusion.git", rev = "706bd2a27cd03a95c9e57d5dd146943efa330ea7", version = "0.1.0", optional = true }
+protium = { git = "https://github.com/protium-data/protium.git", rev = "a93f320ed9898a0dff466454ffeb27c3401a0c36", version = "0.1.0", features = ["schema-avro", "schema-csv", "schema-json", "schema-parquet", "schema-asn1"] }
+protium-datafusion = { git = "https://github.com/protium-data/protium-datafusion.git", rev = "25af2ebc797e909c7ac5fedd258496865ccafeb3", version = "0.1.0", optional = true }
 anyhow = "1"
 apache-avro = { version = "0.21", default-features = false }
 blake3 = "1"
@@ -35,7 +35,7 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread"], optional = true }
 url = { version = "2", optional = true }
 
 [dev-dependencies]
-protium = { git = "https://github.com/protium-data/protium.git", rev = "74c6b225ceb16d50dd12a937eb066312b1e45c1d", features = ["arrow"] }
+protium = { git = "https://github.com/protium-data/protium.git", rev = "a93f320ed9898a0dff466454ffeb27c3401a0c36", features = ["arrow"] }
 arrow = { version = "60.2", default-features = false }
 assert_cmd = "2"
 predicates = "3"

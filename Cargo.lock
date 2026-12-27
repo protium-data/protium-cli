@@ -2427,7 +2427,7 @@ dependencies = [
 [[package]]
 name = "protium"
 version = "0.1.0"
-source = "git+https://github.com/protium-data/protium.git?rev=74c6b225ceb16d50dd12a937eb066312b1e45c1d#74c6b225ceb16d50dd12a937eb066312b1e45c1d"
+source = "git+https://github.com/protium-data/protium.git?rev=a93f320ed9898a0dff466454ffeb27c3401a0c36#a93f320ed9898a0dff466454ffeb27c3401a0c36"
 dependencies = [
  "apache-avro",
  "arrow",
@@ -2476,7 +2476,7 @@ dependencies = [
 [[package]]
 name = "protium-datafusion"
 version = "0.1.0"
-source = "git+https://github.com/protium-data/protium-datafusion.git?rev=706bd2a27cd03a95c9e57d5dd146943efa330ea7#706bd2a27cd03a95c9e57d5dd146943efa330ea7"
+source = "git+https://github.com/protium-data/protium-datafusion.git?rev=25af2ebc797e909c7ac5fedd258496865ccafeb3#25af2ebc797e909c7ac5fedd258496865ccafeb3"
 dependencies = [
  "arrow",
  "arrow-cast",

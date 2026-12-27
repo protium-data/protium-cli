@@ -15,8 +15,7 @@
 //! | `catalog verify` | Check the schemas in a catalog |
 //! | `sql` | Run an SQL query on `.protium` files (needs the feature `sql`) |
 
-// Safety-first: deny panicking unwrap/expect/panic in binary code too (the
-// library is covered by the same deny in lib.rs). See lib.rs for rationale.
+// Invalid input must produce an error instead of a panic.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 // `println!` panics if the reader has ended, as after `| head`. Use `cli::stdout::print`.
 #![deny(clippy::print_stdout)]

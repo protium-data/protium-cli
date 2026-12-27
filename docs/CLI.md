@@ -28,7 +28,7 @@ The tests of the project run the examples of this guide, so they show what the p
 
 ## Install
 
-With all three repositories checked out as in the [README](../README.md), run
+From the root of [this repository](../README.md), run
 
 ```bash
 cargo install --path . --locked

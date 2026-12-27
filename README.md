@@ -5,8 +5,8 @@ The `protium` program converts, queries and checks columnar files. See the
 
 ## Build
 
-During the split, keep the `protium`, `protium-datafusion` and `protium-cli` checkouts in the
-same parent directory. Cargo uses local paths until the library releases are available.
+Cargo fetches fixed revisions of [Protium](https://github.com/protium-data/protium)
+and [its DataFusion provider](https://github.com/protium-data/protium-datafusion).
 From this directory, with Rust 1.95 or later, run
 
 ```bash
@@ -21,17 +21,26 @@ The program is called `protium` in both builds.
 
 ```console
 $ cat events.csv
-id,city
-1,Oslo
-2,Paris
+ts,user_id,event_type,amount
+2026-01-01T08:00:00Z,17,view,
+2026-01-01T08:00:02Z,42,buy,19.90
+2026-01-01T08:00:05Z,17,buy,5.25
+2026-01-02T09:30:00Z,8,view,
+2026-01-02T09:31:10Z,42,buy,7.00
+2026-01-03T07:15:00Z,17,share,
 $ protium convert events.csv -o events.protium
 wrote 'events.protium'
-$ protium convert events.protium -o back.csv
-wrote 'back.csv'
-$ cat back.csv
-id,city
-1,Oslo
-2,Paris
+$ protium sql "SELECT event_type, count(*) AS n, sum(amount) AS total
+>     FROM events GROUP BY event_type ORDER BY event_type" events.protium
++------------+---+-------+
+| event_type | n | total |
++------------+---+-------+
+| buy        | 3 | 32.15 |
+| share      | 1 |       |
+| view       | 2 |       |
++------------+---+-------+
+$ protium convert events.protium -o events.parquet
+wrote 'events.parquet'
 ```
 
 ## License

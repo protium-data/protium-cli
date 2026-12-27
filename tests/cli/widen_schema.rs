@@ -1051,3 +1051,69 @@ fn typed_floats_keep_their_value_when_widened_or_converted_to_integers() {
         }
     }
 }
+
+#[test]
+fn signed_integer_limits_convert_to_float_only_when_exact() {
+    let dir = TempDir::new().unwrap();
+    let schema_for = |name, data_type| {
+        let lt = primitive(data_type);
+        let spec = ColumnSpec::new("n", lt.clone(), default_encodings(&lt));
+        std::fs::write(
+            dir.path().join(name),
+            Schema::new(vec![spec]).to_json().unwrap(),
+        )
+        .unwrap();
+    };
+    schema_for("int.json", DataType::I64);
+    schema_for("float.json", DataType::F64);
+    for (n, fits) in [(i64::MIN, true), (i64::MIN + 1, false), (i64::MAX, false)] {
+        write(&dir, "in.json", &format!("{{\"n\":{n}}}\n"));
+        ok(
+            &dir,
+            &[
+                "convert",
+                "in.json",
+                "--schema",
+                "int.json",
+                "--strict-schema",
+                "-o",
+                "in.protium",
+            ],
+        );
+        ok(&dir, &["convert", "in.protium", "-o", "in.parquet"]);
+        let result = protium(
+            &dir,
+            &[
+                "convert",
+                "in.parquet",
+                "--schema",
+                "float.json",
+                "--strict-schema",
+                "-o",
+                "out.protium",
+            ],
+        );
+        let message = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.success(), fits, "{n}: {message}");
+        if fits {
+            let file = std::fs::File::open(dir.path().join("out.protium")).unwrap();
+            let mut reader = ProtiumReader::new(file, &CoderRegistry::default()).unwrap();
+            let values = reader.read_column("n").unwrap();
+            assert_eq!(
+                values,
+                protium::LogicalColumn::Primitive(protium::ColumnData::F64(vec![n as f64]))
+            );
+        } else {
+            assert!(message.contains(&n.to_string()), "{message}");
+        }
+    }
+}
+
+#[test]
+fn the_shortest_float_text_can_name_a_different_integer() {
+    // The nearest f64 is 2^63. Its shortest text ends in 6000.
+    let cases = [(primitive(DataType::F64), "\"9223372036854776000\"", None)];
+    for format in ["csv", "json"] {
+        check_values(format, &cases);
+    }
+}

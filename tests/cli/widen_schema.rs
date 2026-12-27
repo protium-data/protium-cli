@@ -713,6 +713,13 @@ fn numbers_must_be_in_the_range_of_their_type() {
         (primitive(DataType::F32), "\"1e39\"", None),
         (primitive(DataType::F32), "\"1e-46\"", None),
     ];
+    let underflow = [
+        (primitive(DataType::F64), "1e-500", None),
+        (primitive(DataType::F64), "-2.1E-500", None),
+        (primitive(DataType::F64), "0e-500", Some("0.0")),
+    ];
+    check_values("json", &underflow);
+    check_nested_values("json", &underflow);
     check_values("csv", &cases[..4]);
     check_values("json", &cases);
     check_nested_values("json", &cases);

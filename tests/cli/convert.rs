@@ -513,7 +513,7 @@ fn flag_overrides_extension() {
 // 9. Parquet with OPTIONAL columns
 // ---------------------------------------------------------------------------
 //
-// The production loader (`src/cli/loader.rs::strings_to_logical_column`) must
+// The Parquet loader must
 // produce recursive-shaped `LogicalColumn::Nullable { present, value: Box::new(...) }`
 // when the inferred schema is the recursive `Nullable { inner }`. A mismatched
 // column shape is rejected by the writer with "logical column shape does not

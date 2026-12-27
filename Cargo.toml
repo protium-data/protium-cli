@@ -1,0 +1,77 @@
+[package]
+name = "protium-cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+exclude = ["/data/", "/tests/measurements.rs"]
+description = "The program protium: converts, queries and checks .protium files."
+repository = "https://github.com/protium-data/protium-cli"
+
+[package.metadata.binstall]
+disabled-strategies = ["quick-install", "compile"]
+pkg-fmt = "tgz"
+pkg-url = "{ repo }/releases/download/v{ version }/protium-{ target }.tar.gz"
+bin-dir = "protium-{ target }/{ bin }{ binary-ext }"
+
+[features]
+default = ["sql"]
+# SQL needs Rust 1.95.
+sql = ["dep:protium-datafusion", "dep:datafusion", "dep:tokio", "dep:url"]
+
+[dependencies]
+protium = { git = "https://github.com/protium-data/protium.git", rev = "a93f320ed9898a0dff466454ffeb27c3401a0c36", version = "0.1.0", features = ["schema-avro", "schema-csv", "schema-json", "schema-parquet", "schema-asn1"] }
+protium-datafusion = { git = "https://github.com/protium-data/protium-datafusion.git", rev = "25af2ebc797e909c7ac5fedd258496865ccafeb3", version = "0.1.0", optional = true }
+anyhow = "1"
+apache-avro = { version = "0.21", default-features = false }
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+csv = "1"
+datafusion = { version = "56", default-features = false, optional = true }
+parquet = { version = "60.2", default-features = false, features = ["snap", "zstd", "lz4"] }
+serde_json = { version = "1", features = ["float_roundtrip", "unbounded_depth", "preserve_order"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread"], optional = true }
+url = { version = "2", optional = true }
+
+[dev-dependencies]
+protium = { git = "https://github.com/protium-data/protium.git", rev = "a93f320ed9898a0dff466454ffeb27c3401a0c36", features = ["arrow"] }
+arrow = { version = "60.2", default-features = false }
+assert_cmd = "2"
+predicates = "3"
+tempfile = "3"
+
+[[bin]]
+name = "protium"
+path = "src/main.rs"
+bench = false
+
+[[test]]
+name = "documents"
+required-features = ["sql"]
+
+[[test]]
+name = "sql"
+required-features = ["sql"]
+
+[profile.release]
+codegen-units = 1
+strip = true
+# After a panic the program ends, so it needs no code that cleans up: 11 MB less with SQL. `main`
+# deletes the temporary files. Tests need that code, so `cargo test --release` compiles all crates
+# twice.
+panic = "abort"
+
+# These crates plan a query and never see its rows. With small instead of fast code the program has
+# 10 MB less, and queries take as long as before.
+[profile.release.package]
+datafusion.opt-level = "s"
+datafusion-catalog.opt-level = "s"
+datafusion-catalog-listing.opt-level = "s"
+datafusion-datasource.opt-level = "s"
+datafusion-expr.opt-level = "s"
+datafusion-optimizer.opt-level = "s"
+datafusion-physical-optimizer.opt-level = "s"
+datafusion-pruning.opt-level = "s"
+datafusion-sql.opt-level = "s"
+sqlparser.opt-level = "s"

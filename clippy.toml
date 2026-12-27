@@ -1,0 +1,4 @@
+# The CLI denies unwrap, expect and panic. Tests use them to report failures.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

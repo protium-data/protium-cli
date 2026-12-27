@@ -535,7 +535,7 @@ impl Output {
     }
 
     /// The file to write to until [`Self::commit`], if there is one.
-    #[cfg(feature = "datafusion")]
+    #[cfg(feature = "sql")]
     pub fn temporary(&self) -> Option<&Path> {
         self.temporary.as_deref()
     }

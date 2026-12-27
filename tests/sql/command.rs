@@ -518,7 +518,7 @@ fn sql_prints_the_message_of_an_error_once() {
         (
             "SELECT ID FROM t",
             "t.protium",
-            "No field named \"ID\". Valid fields are",
+            "No field named \"ID\". Did you mean 't.id'?\nValid fields are t.id, t.label.",
         ),
         ("SELECT id FROM cells", "t.protium", "cells' not found"),
         (
@@ -545,6 +545,214 @@ fn sql_prints_the_message_of_an_error_once() {
         assert!(!error.contains("ProtiumTableProvider"), "{error}");
         assert!(!error.contains("ParserError"), "{error}");
     }
+}
+
+/// Write `text` as `NAME.csv`, and convert it to `NAME.protium` with few rows per stripe.
+fn convert_csv(dir: &TempDir, name: &str, text: &str, stripe_rows: &str) {
+    fs::write(dir.path().join(name).with_extension("csv"), text).unwrap();
+    let [from, to] = ["csv", "protium"].map(|ending| format!("{name}.{ending}"));
+    let mut convert = protium_cmd();
+    convert.current_dir(dir).args(["convert", &from, "-o", &to]);
+    convert.args(["--stripe-rows", stripe_rows]);
+    convert.assert().success();
+}
+
+/// `tests/sql/session.rs` has more queries that need the session of the command.
+#[test]
+fn the_command_avoids_errors_of_datafusion() {
+    let dir = TempDir::new().unwrap();
+    convert_csv(&dir, "a", "k\n1\n2\n2\n", "2");
+    convert_csv(&dir, "b", "k\n2\n2\n3\n", "2");
+    let query = "SELECT sum(one) FROM (SELECT k, 1 AS one FROM a) a JOIN b ON a.k = b.k";
+    assert_eq!(number_from(&dir, query, &["a.protium", "b.protium"]), "4");
+
+    convert_csv(&dir, "Calls", "Cell,Ts\n1,5\n1,6\n2,5\n2,5\n", "2");
+    let query = "WITH g AS (SELECT c.Cell, Calls.Ts FROM (SELECT DISTINCT Cell FROM Calls) c
+            JOIN Calls ON c.Cell = Calls.Cell GROUP BY c.Cell, Calls.Ts)
+        SELECT count(*) FROM (SELECT Cell, Ts FROM g GROUP BY Cell, Ts)";
+    assert_eq!(number_from(&dir, query, &["Calls.protium"]), "3");
+}
+
+#[test]
+fn sum_of_no_rows_is_null() {
+    let dir = TempDir::new().unwrap();
+    copy_to_named(&write_id_file(0), &dir, "t.protium");
+    for value in ["id", "1", "one"] {
+        let query = format!("SELECT sum({value}) IS NULL FROM (SELECT id, 1 AS one FROM t)");
+        assert_eq!(number_from(&dir, &query, &["t.protium"]), "true", "{value}");
+    }
+}
+
+#[test]
+fn sets_have_one_nan_and_a_null_can_be_any_value() {
+    let dir = TempDir::new().unwrap();
+    convert_csv(&dir, "t", "f,k\nNaN,1\nNaN,1\n1.5,1\n1.5,\n", "2");
+    for (query, expected) in [
+        ("SELECT count(*) FROM (SELECT DISTINCT f, k FROM t)", "3"),
+        (
+            "SELECT count(*) FROM (SELECT f, k FROM t INTERSECT SELECT f, k FROM t)",
+            "3",
+        ),
+        (
+            "SELECT max(n) FROM (SELECT f, sum(DISTINCT k) AS n FROM t GROUP BY f)",
+            "1",
+        ),
+        (
+            "SELECT count(*) FROM t WHERE f NOT IN (SELECT k FROM t)",
+            "0",
+        ),
+    ] {
+        assert_eq!(
+            number_from(&dir, query, &["t.protium"]),
+            expected,
+            "{query}"
+        );
+    }
+}
+
+/// The guide has a table of queries with wrong results, and of what to write instead. Queries
+/// that a new version of DataFusion answers right must leave the guide.
+#[test]
+fn queries_of_the_guide_are_still_wrong() {
+    let dir = TempDir::new().unwrap();
+    let prices = "k,price
+1,1234567.89
+2,1.10
+2,2.20
+";
+    let events = "k,ts
+2,2026-01-01 05:00:00
+2,2026-01-01 06:00:00
+3,2026-01-02 07:00:00
+";
+    convert_csv(&dir, "a", prices, "2");
+    convert_csv(&dir, "b", events, "2");
+    let grouped = "SELECT u.k, b.ts FROM (SELECT k FROM b GROUP BY k) u
+        JOIN b ON u.k = b.k GROUP BY u.k, b.ts";
+    let count = "|> AGGREGATE count(*) AS n GROUP BY k, ts |> AGGREGATE count(*) AS n";
+    let listed = "SELECT count(*) FROM (SELECT price::decimal(12, 2) AS price, k FROM a)
+        WHERE (price, k)";
+    let range = "RANGE 0.15 PRECEDING";
+    let tenths = "FROM (SELECT (value / 10.0)::decimal(4, 1) AS p FROM range(10, 13))";
+    let anti = "SELECT count(*) FROM a LEFT JOIN b USING (k) LEFT ANTI JOIN";
+    let recursive = "WITH RECURSIVE t(a, b, c) AS
+        (VALUES (1, NULL, 2), (1, 2, NULL), (1, 5, 6), (1, 7, 8)), r AS (SELECT * FROM t";
+    for (wrong, instead, right) in [
+        (
+            "FROM a |> FULL JOIN b USING (k) |> AGGREGATE count(k) AS n",
+            "SELECT count(k) FROM a FULL JOIN b USING (k)",
+            "6",
+        ),
+        (
+            "FROM a |> WHERE k = 1 |> RIGHT JOIN b USING (k) |> AGGREGATE count(k) AS n",
+            "SELECT count(k) FROM (SELECT * FROM a WHERE k = 1) RIGHT JOIN b USING (k)",
+            "3",
+        ),
+        (
+            "SELECT max(round(price::decimal(12, 2) * 0.5, 2)) FROM a",
+            "SELECT max(round(price::decimal(12, 2) * 0.5::decimal(2, 1), 2)) FROM a",
+            "617283.95",
+        ),
+        (
+            &format!("{listed} IN ((1234567.89, 1), (1.10, 2))"),
+            &format!("{listed} IN (('1234567.89', 1), ('1.10', 2))"),
+            "2",
+        ),
+        (
+            &format!(
+                "SELECT max(n) FROM (SELECT count(*) OVER (ORDER BY p {range}) AS n {tenths})"
+            ),
+            &format!(
+                "SELECT max(n) FROM (SELECT count(*) OVER (ORDER BY p::decimal(5, 2) {range}) AS n
+                    {tenths})"
+            ),
+            "2",
+        ),
+        (
+            &format!("{anti} b USING (k) WHERE a.k < 3"),
+            &format!("{anti} b AS c USING (k) WHERE a.k < 3"),
+            "1",
+        ),
+        (
+            &format!("{recursive} UNION SELECT * FROM r) SELECT count(*) FROM r"),
+            &format!(
+                "{recursive} UNION ALL SELECT * FROM r WHERE false)
+                    SELECT count(*) FROM (SELECT DISTINCT * FROM r)"
+            ),
+            "4",
+        ),
+        (
+            &format!("{grouped} {count}"),
+            &format!("SELECT * FROM ({grouped}) {count}"),
+            "3",
+        ),
+    ] {
+        let answer = |query: &str| number_from(&dir, query, &["a.protium", "b.protium"]);
+        assert_eq!(answer(instead), right, "{instead}");
+        assert_ne!(answer(wrong), right, "remove it from docs/CLI.md: {wrong}");
+    }
+}
+
+/// A `COPY` that fails leaves the old file, or none, and nothing next to it.
+#[test]
+fn copy_replaces_a_file_only_with_a_complete_one() {
+    let dir = TempDir::new().unwrap();
+    // These characters have a meaning in patterns and in URLs.
+    let dir = dir.path().join("data [1] %41");
+    fs::create_dir(&dir).unwrap();
+    fs::copy(write_id_file(3).path(), dir.join("t.protium")).unwrap();
+    let copy = |divisor: &str, target: &str| {
+        let query = format!("COPY (SELECT 6/{divisor} AS q FROM t) TO '{target}'");
+        let mut command = protium_cmd();
+        command.current_dir(&dir).args(["sql", &query, "t.protium"]);
+        command.assert()
+    };
+    let url = format!("file:///{}/url.csv", dir.display()).replace('%', "%25");
+    for (target, name) in [
+        ("out.csv", "out.csv"),
+        ("out.json", "out.json"),
+        ("out.arrow", "out.arrow"),
+        ("a%20b#c.csv", "a%20b#c.csv"),
+        (&url, "url.csv"),
+    ] {
+        let path = dir.join(name);
+        copy("id", target).failure();
+        assert!(!path.exists(), "{name}");
+        fs::write(&path, "old").unwrap();
+        copy("id", target).failure();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old", "{name}");
+        copy("(id + 1)", target).success();
+        let new = fs::read(&path).unwrap();
+        match name {
+            _ if name.ends_with(".csv") => assert_eq!(new, b"q\n6\n3\n2\n", "{name}"),
+            _ if name.ends_with(".json") => {
+                assert_eq!(new, b"{\"q\":6}\n{\"q\":3}\n{\"q\":2}\n", "{name}");
+            }
+            _ => assert!(new.starts_with(b"ARROW1"), "{name}"),
+        }
+        fs::remove_file(&path).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "{name}");
+    }
+
+    // Without rows, there is still a file.
+    let mut command = protium_cmd();
+    let query = "COPY (SELECT id FROM t WHERE id > 5) TO 'none.csv'";
+    command.current_dir(&dir).args(["sql", query, "t.protium"]);
+    command.assert().success();
+    assert_eq!(fs::read_to_string(dir.join("none.csv")).unwrap(), "id\n");
+
+    let mut permissions = fs::metadata(dir.join("none.csv")).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(dir.join("none.csv"), permissions).unwrap();
+    let error = copy("(id + 1)", "none.csv").failure();
+    error.stderr(predicate::str::contains("none.csv': Permission denied"));
+    assert_eq!(fs::read_to_string(dir.join("none.csv")).unwrap(), "id\n");
+
+    // Everything else is a directory, which gets new files.
+    for _ in 0..2 {
+        copy("(id + 1)", "several.csv/").success();
+    }
+    assert_eq!(fs::read_dir(dir.join("several.csv")).unwrap().count(), 2);
 }
 
 /// A query can read several files.
@@ -589,4 +797,21 @@ fn sql_explains_files_with_their_schema_in_a_catalog() {
     protium("slice t.protium -o copy.protium --catalog catalog --columns id,label").success();
     let rows = number_from(&dir, "SELECT count(*) FROM copy", &["copy.protium"]);
     assert_eq!(rows, "2");
+}
+
+#[test]
+fn sql_runs_deep_and_long_queries() {
+    let file = write_id_file(3);
+    let table = format!("t={}", file.path().display());
+    let deep = format!(
+        "SELECT count(*) FROM {}t{}",
+        "(SELECT * FROM ".repeat(40),
+        ")".repeat(40)
+    );
+    let parts: Vec<_> = (0..1500).map(|i| format!("SELECT {i} AS k")).collect();
+    let long = format!("SELECT count(*) FROM ({})", parts.join(" UNION ALL "));
+    for (query, count) in [(deep, "| 3 "), (long, "| 1500 ")] {
+        let command = protium_cmd().args(["sql", &query, &table]).assert();
+        command.success().stdout(predicate::str::contains(count));
+    }
 }

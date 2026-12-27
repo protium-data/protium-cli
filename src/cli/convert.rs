@@ -514,6 +514,12 @@ impl Output {
         self.temporary.is_some()
     }
 
+    /// The file to write to until [`Self::commit`], if there is one.
+    #[cfg(feature = "datafusion")]
+    pub fn temporary(&self) -> Option<&Path> {
+        self.temporary.as_deref()
+    }
+
     pub fn create(&self) -> anyhow::Result<File> {
         self.open()
             .with_context(|| format!("creating output file '{}'", self.path.display()))

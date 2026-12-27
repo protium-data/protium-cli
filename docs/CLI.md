@@ -247,8 +247,8 @@ To convert many files of the same kind, choose the encodings once with
 rows into one. Smaller stripes need less memory for writing, and SQL can skip more, but the file
 gets larger. The web analytics table with 10,000 rows per stripe needs 200 instead of 988 MB of
 memory on the same server, and the file has 101.6 instead of 97.2 MB. With fewer rows it grows
-faster: two 5G tables got 14 and 22 % larger with 1,000 rows per stripe, and about three times as
-large with 100.
+faster: 5G tables got 17 % larger with 1,000 rows per stripe, and 83 % with 100 (medians of 11
+tables).
 
 A JSON file with one large array is read as a whole, so one object per line needs less memory.
 
@@ -259,9 +259,9 @@ subscriber IDs. SQL can then skip the stripes without the value:
 protium convert records.csv -o records.protium --bloom imsi,cell_id
 ```
 
-They cost about 1.2 bytes per different value and stripe. Columns with at most 256 different values
-in a stripe do not need one, because these values are stored anyway, up to 8 KB of text. There are
-no Bloom filters for booleans, decimals and nested data.
+They cost about 1.2 bytes per different value and stripe. Columns with few different values do not
+need one, because [these are stored anyway](#why-queries-are-fast). There are no Bloom filters for
+booleans, decimals and nested data.
 
 ### All options
 
@@ -498,9 +498,10 @@ Use this for large results, because a result on the screen is first collected in
 A query reads only the columns that it names, and leaves out what it does not need:
 
 - `count(*)`, `min` and `max` of a whole table usually need no data at all.
-- Every stripe has the smallest and the largest value of each column, and all its values if there
-  are at most 256, with up to 8 KB of text (not for booleans and decimals). Stripes that cannot
-  match are skipped. This works best if the rows are sorted by the column, as times often are.
+- Every stripe has the smallest and the largest value of each column. If there are few different
+  values, it has all of them: at most 256, at most one for every 16 rows, and up to 8 KB of text
+  (not for booleans and decimals). Stripes that cannot match are skipped. This works best if the
+  rows are sorted by the column, as times often are.
 - For other columns with many values, [Bloom filters](#stripes-memory-and-bloom-filters) let `=` and
   `IN` skip stripes.
 - In the other stripes, the columns in `WHERE` are read first. Of the rest, only the parts with rows

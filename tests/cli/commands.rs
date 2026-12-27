@@ -4,11 +4,13 @@
 //! All tests use deterministic synthetic data written to temporary files.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Cursor, Write, pipe};
 use std::path::PathBuf;
+use std::process::Stdio;
 
 use assert_cmd::Command;
 use predicates::prelude::*;
+use protium::{CoderRegistry, ProtiumReader};
 use tempfile::TempDir;
 
 // ---------------------------------------------------------------------------
@@ -233,7 +235,7 @@ fn compare_csv_custom_codecs() {
     cmd.arg("compare")
         .arg(&csv)
         .arg("--codecs")
-        .arg("zstd,snappy");
+        .arg("zstd, snappy");
     let output = cmd.assert().success();
 
     let stdout = String::from_utf8(output.get_output().stdout.clone()).unwrap();
@@ -244,6 +246,23 @@ fn compare_csv_custom_codecs() {
     assert_eq!(data_rows.len(), 2, "expected exactly 2 data rows");
     assert!(stdout.contains("zstd"), "missing zstd row");
     assert!(stdout.contains("snappy"), "missing snappy row");
+}
+
+/// The input does not exist, so an error about it would come first otherwise.
+#[test]
+fn compare_refuses_unknown_codecs_before_it_reads_the_input() {
+    let dir = TempDir::new().unwrap();
+    for codecs in ["foo", "zstd,ZSTD", "zstd,", "pcodec"] {
+        let args = format!("compare missing.csv --codecs {codecs}");
+        let out = protium_in(&dir, &args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{codecs}: {out:?}");
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(!error.contains("missing.csv"), "{codecs}: {error}");
+        let unknown = codecs.trim_start_matches("zstd,");
+        for part in ["zstd", "lz4", "snappy", &format!("'{unknown}'")] {
+            assert!(error.contains(part), "{part} is missing in {error}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -356,4 +375,189 @@ fn convert_json_roundtrip() {
     vcmd.assert()
         .success()
         .stdout(predicate::str::contains("OK"));
+}
+
+// ---------------------------------------------------------------------------
+// Standard output and standard error that nobody reads
+// ---------------------------------------------------------------------------
+
+/// The program in the directory `dir`, with arguments that have no spaces.
+fn protium_in(dir: &TempDir, args: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_protium"));
+    command.current_dir(dir.path()).args(args.split(' '));
+    command
+}
+
+/// The end of a pipe that a program writes to, after the one that reads it has ended, as
+/// `head` does when it has its lines.
+fn closed_pipe() -> Stdio {
+    let (_, writer) = pipe().unwrap();
+    writer.into()
+}
+
+/// `dir` with `test.csv`, `test.protium`, `empty.protium`, which has no rows, and `catalog`.
+fn write_files_for_all_commands(dir: &TempDir) {
+    write_test_csv(dir);
+    fs::write(dir.path().join("empty.csv"), "id,value\n").unwrap();
+    for args in [
+        "convert empty.csv -o empty.protium",
+        "convert test.csv -o test.protium --catalog catalog",
+        "convert test.csv -o test.protium",
+    ] {
+        let out = protium_in(dir, args).output().unwrap();
+        assert!(out.status.success(), "{args}: {out:?}");
+    }
+}
+
+/// Every command that prints to standard output, for the files of
+/// [`write_files_for_all_commands`].
+const PRINTING_COMMANDS: [&str; 10] = [
+    "infer-schema test.csv",
+    "optimize-schema test.csv",
+    "compare test.csv",
+    "stats test.protium",
+    "stats test.protium --json",
+    "stats empty.protium",
+    "stats empty.protium --json",
+    "verify test.protium",
+    "catalog list catalog",
+    "catalog verify catalog",
+];
+
+#[test]
+fn commands_end_quietly_when_nobody_reads_their_output() {
+    let dir = TempDir::new().unwrap();
+    write_files_for_all_commands(&dir);
+    for args in PRINTING_COMMANDS {
+        let out = protium_in(&dir, args).stdout(closed_pipe()).output();
+        let out = out.unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{args}");
+        assert_eq!(out.status.code(), Some(0), "{args}");
+    }
+}
+
+/// A full disk is not a reader that has ended.
+#[cfg(target_os = "linux")]
+#[test]
+fn commands_fail_when_their_output_cannot_be_written() {
+    let dir = TempDir::new().unwrap();
+    write_files_for_all_commands(&dir);
+    for args in PRINTING_COMMANDS {
+        let full = fs::File::create("/dev/full").unwrap();
+        let out = protium_in(&dir, args).stdout(full).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "error: writing to standard output: No space left on device (os error 28)\n",
+            "{args}"
+        );
+        assert_eq!(out.status.code(), Some(1), "{args}");
+    }
+}
+
+/// The file that a command was told to write is incomplete then.
+#[test]
+fn a_closed_pipe_as_the_output_file_is_an_error() {
+    let dir = TempDir::new().unwrap();
+    write_files_for_all_commands(&dir);
+    for args in [
+        "convert test.protium --to csv -o /dev/stdout",
+        "convert test.csv --to protium -o /dev/stdout",
+    ] {
+        let out = protium_in(&dir, args).stdout(closed_pipe()).output();
+        let out = out.unwrap();
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(message.contains("Broken pipe"), "{args}: {message}");
+        assert_eq!(out.status.code(), Some(1), "{args}");
+    }
+}
+
+/// `2>&1 | head` ends after some notes, but the files are still needed.
+#[test]
+fn files_are_written_when_nobody_reads_the_notes() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("numbers.csv"), "id\n1\n").unwrap();
+    fs::write(dir.path().join("texts.csv"), "id\none\n").unwrap();
+    // A warning says that the column is text now, before the file is written.
+    for args in [
+        "infer-schema numbers.csv --out schema.json",
+        "convert texts.csv --schema schema.json -o texts.protium",
+    ] {
+        let status = protium_in(&dir, args).stderr(closed_pipe()).status();
+        assert_eq!(status.unwrap().code(), Some(0), "{args}");
+    }
+    assert!(dir.path().join("texts.protium").exists());
+
+    // The exit code of an error does not need its message.
+    let mut verify = protium_in(&dir, "verify texts.csv");
+    let status = verify.stderr(closed_pipe()).status().unwrap();
+    assert_eq!(status.code(), Some(1));
+}
+
+// ---------------------------------------------------------------------------
+// verify
+// ---------------------------------------------------------------------------
+
+/// Also the statistics, which nothing needs to read the columns.
+#[test]
+fn verify_notices_every_changed_byte_of_the_metadata() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("x.csv"), "id,name\n1,a\n2,b\n").unwrap();
+    let convert = protium_in(&dir, "convert x.csv -o x.protium")
+        .output()
+        .unwrap();
+    assert!(convert.status.success());
+    let path = dir.path().join("x.protium");
+    let file = fs::read(&path).unwrap();
+    let reader = ProtiumReader::new(Cursor::new(&file), &CoderRegistry::default()).unwrap();
+    let (header, body, _) = reader.region_sizes();
+    for at in (header + body) as usize..file.len() {
+        let mut changed = file.clone();
+        changed[at] ^= 1 << (at % 8);
+        fs::write(&path, changed).unwrap();
+        let out = protium_in(&dir, "verify x.protium").output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "byte {at}: {out:?}");
+        assert!(out.stdout.is_empty(), "byte {at}: {out:?}");
+        assert!(!out.stderr.is_empty(), "byte {at}: {out:?}");
+    }
+}
+
+#[test]
+fn messages_say_what_is_wrong_with_a_file() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("x.csv"), "id,name\n1,a\n2,b\n").unwrap();
+    let convert = protium_in(&dir, "convert x.csv -o x.protium").output();
+    assert!(convert.unwrap().status.success());
+    let path = dir.path().join("x.protium");
+    let file = fs::read(&path).unwrap();
+    let reader = ProtiumReader::new(Cursor::new(&file), &CoderRegistry::default()).unwrap();
+    let mut damaged = file.clone();
+    damaged[reader.region_sizes().0 as usize] ^= 1;
+    let verify = |path: &str, input: Stdio| {
+        let mut command = protium_in(&dir, &format!("verify {path}"));
+        let out = command.stdin(input).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        String::from_utf8(out.stderr).unwrap()
+    };
+    for (bytes, message) in [
+        (&file[..0], "the file is empty"),
+        (&file[..5], "not a Protium file: it has only 5 bytes"),
+        (b"id,name\n1,a\n", "not a Protium file: bad magic"),
+        (
+            &file[..file.len() - 9],
+            "end of the file is missing or damaged",
+        ),
+        (
+            &damaged,
+            "column 'id': stripe 0 leaf 'values' CRC32C mismatch",
+        ),
+    ] {
+        fs::write(&path, bytes).unwrap();
+        let error = verify("x.protium", Stdio::null());
+        assert!(error.contains(message), "{error}");
+    }
+    let error = verify(".", Stdio::null());
+    assert!(error.contains("Is a directory"), "{error}");
+    let (empty, _) = pipe().unwrap();
+    let error = verify("/dev/stdin", empty.into());
+    assert!(error.contains("a pipe cannot be read"), "{error}");
 }

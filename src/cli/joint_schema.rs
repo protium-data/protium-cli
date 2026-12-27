@@ -1,5 +1,7 @@
 //! One schema for several files of the same kind.
 
+use std::fs::File;
+use std::io::BufReader;
 use std::path::Path;
 
 use anyhow::{Context, bail};
@@ -23,16 +25,16 @@ pub fn infer(inputs: &[&Path], fmt: Format, opts: &LoadOptions<'_>) -> anyhow::R
     match fmt {
         Format::Csv => {
             let mut inferrer = CsvInferrer::new(opts.csv());
-            let schema = infer_text(inputs, |text| {
-                inferrer.add(text)?;
+            let schema = infer_text(inputs, |file| {
+                inferrer.add_reader(file)?;
                 Ok(inferrer.schema())
             })?;
             Ok(schema.with_null_values(opts.null_values.to_vec()))
         }
         Format::Json => {
             let mut inferrer = JsonInferrer::new(JsonInferOptions::default());
-            infer_text(inputs, |text| {
-                inferrer.add(text)?;
+            infer_text(inputs, |file| {
+                inferrer.add_reader(BufReader::new(file))?;
                 Ok(inferrer.schema())
             })
         }
@@ -41,18 +43,18 @@ pub fn infer(inputs: &[&Path], fmt: Format, opts: &LoadOptions<'_>) -> anyhow::R
     }
 }
 
-/// The schema after the last of `inputs`. `add` takes the text of a file and returns the
-/// schema for all files so far, if they are enough for one.
+/// The schema after the last of `inputs`. `add` reads a file and returns the schema for all
+/// files so far, if they are enough for one.
 fn infer_text(
     inputs: &[&Path],
-    mut add: impl FnMut(&str) -> protium::Result<protium::Result<Schema>>,
+    mut add: impl FnMut(File) -> protium::Result<protium::Result<Schema>>,
 ) -> anyhow::Result<Schema> {
     let mut changes = Changes::default();
     let mut missing = None;
     for input in inputs {
-        let schema = std::fs::read_to_string(input)
+        let schema = File::open(input)
             .map_err(protium::ProtiumError::Io)
-            .and_then(|text| add(&text))
+            .and_then(&mut add)
             .with_context(|| format!("inferring schema from '{}'", input.display()))?;
         match schema {
             Ok(schema) => changes.add(input, schema),

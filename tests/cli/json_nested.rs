@@ -247,6 +247,177 @@ fn flat_json_roundtrip() {
     assert_eq!(rows[2]["score"], serde_json::json!(30));
 }
 
+/// Columns have the order of the fields in the file, and exported objects that of the columns.
+#[test]
+fn json_fields_keep_their_order() {
+    let dir = TempDir::new().unwrap();
+    let convert = |from: &str, to: &str| {
+        let mut run = protium_cmd();
+        let output = run.current_dir(&dir).args(["convert", from, "-o", to]);
+        output.assert().success();
+        fs::read_to_string(dir.path().join(to))
+    };
+    let json = r#"{"zeta":1,"alpha":{"y":2,"b":3},"mid":[{"q":4,"c":5}],"beta":null}
+{"zeta":6,"alpha":{"y":7,"b":8},"mid":[],"beta":"x"}
+"#;
+    fs::write(dir.path().join("in.json"), json).unwrap();
+    // Not text.
+    let _ = convert("in.json", "a.protium");
+    assert_eq!(convert("a.protium", "out.json").unwrap(), json);
+    assert_eq!(
+        convert("a.protium", "out.csv").unwrap(),
+        "zeta,alpha.y,alpha.b,mid,beta\n\
+         1,2,3,\"[{\"\"q\"\":4,\"\"c\"\":5}]\",\n\
+         6,7,8,[],x\n"
+    );
+}
+
+/// Convert `json` to `.protium`, then to every other format and back, and return the JSON
+/// that comes out: directly, and by way of Parquet and Avro.
+fn round_trips(json: &str) -> [String; 3] {
+    let dir = TempDir::new().unwrap();
+    let convert = |from: &str, to: &str| {
+        let mut run = protium_cmd();
+        let output = run.current_dir(&dir).args(["convert", from, "-o", to]);
+        output.assert().success();
+    };
+    fs::write(dir.path().join("in.json"), json).unwrap();
+    convert("in.json", "a.protium");
+    ["", ".parquet", ".avro"].map(|format| {
+        let mut protium = "a.protium".to_string();
+        if !format.is_empty() {
+            protium = format!("back{format}.protium");
+            convert("a.protium", &format!("a{format}"));
+            convert(&format!("a{format}"), &protium);
+        }
+        convert(&protium, "out.json");
+        fs::read_to_string(dir.path().join("out.json")).unwrap()
+    })
+}
+
+#[test]
+fn json_objects_that_are_always_empty_stay_empty() {
+    let json = r#"{"a":{},"b":[{},{}],"c":{"d":{}},"e":{}}
+{"a":{},"b":[],"c":{"d":{}},"e":null}
+"#;
+    for out in round_trips(json) {
+        assert_eq!(out, json);
+    }
+
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("in.json"), json).unwrap();
+    for command in [
+        &["convert", "in.json", "-o", "a.protium", "--optimize"][..],
+        &["convert", "a.protium", "-o", "out.csv"],
+    ] {
+        let mut run = protium_cmd();
+        run.current_dir(&dir).args(command).assert().success();
+    }
+    let csv = fs::read_to_string(dir.path().join("out.csv")).unwrap();
+    assert_eq!(csv, "a,b,c.d,e\n{},\"[{},{}]\",{},{}\n{},[],{},\n");
+}
+
+/// They are texts, because no type of numbers has them all.
+#[test]
+fn json_integers_keep_all_digits() {
+    let json = r#"{"a":18446744073709551615,"b":{"c":[-9223372036854775808,18446744073709551615]},"d":true}
+{"a":-1,"b":{"c":[1.5]},"d":-7}
+{"a":0,"b":{"c":[]},"d":18446744073709551615}
+"#;
+    let texts = r#"{"a":"18446744073709551615","b":{"c":["-9223372036854775808","18446744073709551615"]},"d":"true"}
+{"a":"-1","b":{"c":["1.5"]},"d":"-7"}
+{"a":"0","b":{"c":[]},"d":"18446744073709551615"}
+"#;
+    let [out, ..] = round_trips(json);
+    assert_eq!(out, texts);
+}
+
+#[test]
+fn json_values_can_be_nested_64_levels_deep() {
+    let nested = |open: &str, levels: usize, close: &str| {
+        format!(
+            "{{\"id\":1,\"a\":{}7{}}}\n",
+            open.repeat(levels),
+            close.repeat(levels)
+        )
+    };
+    let dir = TempDir::new().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    let convert = |from: &str, to: &str| {
+        let mut run = protium_cmd();
+        run.arg("convert").arg(file(from)).arg("-o").arg(file(to));
+        run.assert()
+    };
+    for (open, close) in [("{\"f\":", "}"), ("[", "]"), ("[{\"f\":", "}]")] {
+        let levels = open.matches(['{', '[']).count();
+        let json = nested(open, 64 / levels, close);
+        fs::write(file("in.json"), &json).unwrap();
+        for path in [
+            &["in.json", "a.protium", "out.json"][..],
+            &["a.protium", "a.parquet", "b.protium", "out.json"],
+        ] {
+            for step in path.windows(2) {
+                convert(step[0], step[1]).success();
+            }
+            assert_eq!(fs::read_to_string(file("out.json")).unwrap(), json);
+        }
+
+        for too_many in [65_usize, 125, 126, 127, 128, 100_000] {
+            for (before, after) in [("", ""), ("[", "]")] {
+                let json = nested(open, too_many.div_ceil(levels), close);
+                fs::write(file("in.json"), format!("{before}{json}{after}")).unwrap();
+                convert("in.json", "a.protium")
+                    .failure()
+                    .stderr(predicate::str::contains("column 'a'"))
+                    .stderr(predicate::str::contains("more than 64 levels deep"))
+                    .stderr(predicate::str::contains("recursion").not());
+            }
+        }
+    }
+}
+
+/// Only one of the values could be kept.
+#[test]
+fn a_name_that_a_json_object_has_twice_is_an_error() {
+    let dir = TempDir::new().unwrap();
+    let run = |args: &[&str]| {
+        let mut run = protium_cmd();
+        run.current_dir(&dir).args(args).assert()
+    };
+    let write = |text: &str| fs::write(dir.path().join("in.json"), text).unwrap();
+    write("{\"a\":1,\"b\":{\"x\":2}}\n");
+    run(&["optimize-schema", "in.json", "--out", "s.json"]).success();
+    for (json, place) in [
+        (
+            "{\"a\":1}\n\n{\"a\":2,\"b\":null,\"a\":2}\n",
+            "line 3, character 22: an object has the name 'a' twice",
+        ),
+        (
+            "{\"a\":1,\"b\":{\"x\":2,\"x\":3}}\n",
+            "line 1, character 24: column 'b': an object has the name 'x' twice",
+        ),
+        (
+            "\n[\n{\"a\":\"\u{e4}\u{20ac}\u{1f600}\"},\n{\"a\":\"\u{e4}\u{20ac}\u{1f600}\",\"b\":[{\"x\":2,\"\\u0078\":3}]}]",
+            "line 4, character 34: column 'b': an object has the name 'x' twice",
+        ),
+    ] {
+        write(json);
+        for schema in [&[][..], &["--schema", "s.json"]] {
+            let convert = ["convert", "in.json", "-o", "a.protium"];
+            run(&[&convert, schema].concat())
+                .failure()
+                .stderr(predicate::str::contains(place));
+        }
+    }
+    // Other mistakes have the place in the file too.
+    write("{\"a\":1}\n{\"a\":1,\"b\":}\n");
+    run(&["convert", "in.json", "-o", "a.protium"])
+        .failure()
+        .stderr(predicate::str::contains(
+            "line 2, character 12: column 'b': expected value",
+        ));
+}
+
 /// The first 2,000 records do not show that a value can be null, that a number
 /// can have decimals, or that a field exists at all.
 #[test]

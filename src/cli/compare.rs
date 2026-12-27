@@ -6,6 +6,11 @@ use anyhow::Context;
 use protium::CoderRegistry;
 use protium::optimizer::{Optimizer, measure_encoding, reshape_to_schema_type};
 
+use super::stdout::print;
+
+/// What [`Optimizer::with_terminal`] takes.
+const CODECS: [&str; 3] = ["zstd", "lz4", "snappy"];
+
 /// Run the `compare` subcommand.
 ///
 /// Loads the input data, runs [`Optimizer`] with each requested terminal codec,
@@ -13,12 +18,16 @@ use protium::optimizer::{Optimizer, measure_encoding, reshape_to_schema_type};
 ///
 /// `delimiter` is the CSV field delimiter byte (ignored for non-CSV inputs).
 pub fn run(input: &Path, codecs: &[String], delimiter: u8) -> anyhow::Result<()> {
-    if codecs.is_empty() {
-        anyhow::bail!("no codecs specified (use --codecs zstd,lz4,snappy)");
+    if let Some(unknown) = codecs.iter().find(|name| !CODECS.contains(&name.as_str())) {
+        anyhow::bail!(
+            "unknown codec '{unknown}' in --codecs, possible are {}",
+            CODECS.join(", ")
+        );
     }
 
     // Load data (infer schema from file automatically).
     let fmt = super::loader::detect_format(input)?;
+    super::loader::check_reads_again(input, super::loader::SAVE_INPUT)?;
     let opts = super::loader::LoadOptions {
         delimiter,
         null_values: &[],
@@ -79,20 +88,21 @@ pub fn run(input: &Path, codecs: &[String], delimiter: u8) -> anyhow::Result<()>
     }
 
     // Print Markdown table.
-    println!("| Codec  | Encoded bytes | Ratio vs raw |");
-    println!("|--------|--------------|--------------|");
-    for row in &rows {
-        let ratio = if row.encoded == 0 {
-            f64::INFINITY
-        } else {
-            raw_size as f64 / row.encoded as f64
-        };
-        println!(
-            "| {:<6} | {:>12} | {:>10.2}× |",
-            row.codec, row.encoded, ratio
-        );
-    }
-    println!();
-    println!("Raw size: {} bytes", raw_size);
-    Ok(())
+    print(|out| {
+        writeln!(out, "| Codec  | Encoded bytes | Ratio vs raw |")?;
+        writeln!(out, "|--------|--------------|--------------|")?;
+        for row in &rows {
+            let ratio = if row.encoded == 0 {
+                f64::INFINITY
+            } else {
+                raw_size as f64 / row.encoded as f64
+            };
+            writeln!(
+                out,
+                "| {:<6} | {:>12} | {:>10.2}× |",
+                row.codec, row.encoded, ratio
+            )?;
+        }
+        writeln!(out, "\nRaw size: {raw_size} bytes")
+    })
 }

@@ -24,13 +24,15 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::io::ErrorKind;
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use protium::catalog::Catalog;
+use protium::catalog::{Catalog, schema_hash};
 use protium::schema::asn1::BerDecoder;
 use protium::{
-    CoderRegistry, DEFAULT_STRIPE_ROWS, LogicalColumn, LogicalType, ProtiumReader, ProtiumWriter,
+    CoderRegistry, ColumnData, DEFAULT_STRIPE_ROWS, LogicalColumn, LogicalType, ProtiumWriter,
     Schema,
 };
 
@@ -158,10 +160,9 @@ impl ConvertOptions<'_> {
 /// dispatches to the appropriate import or export path.
 ///
 /// When `opts.catalog_dir` is `Some`:
-/// - If converting external → `.protium`, uses [`Catalog::open_writer`] to emit a
-///   catalog-mode file and register the schema as a side-effect.
-/// - If converting `.protium` → external, uses [`ProtiumReader::new_with_resolver`]
-///   so catalog-mode inputs are readable.
+/// - If converting external → `.protium`, writes a catalog-mode file and adds its schema to
+///   the catalog, which is created if it does not exist.
+/// - If converting `.protium` → external, looks for the schemas of catalog-mode inputs there.
 /// - If neither side is `.protium`, prints a warning and continues without using the
 ///   catalog.
 ///
@@ -287,6 +288,10 @@ fn import_to_protium(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<
     if from_fmt == Fmt::Protium {
         bail!("convert: --from protium with --to protium is not meaningful");
     }
+    // The catalog is only needed at the end, which is late for finding a wrong path.
+    if let Some(dir) = catalog_dir.filter(|dir| dir.exists()) {
+        super::reader::open_catalog(dir)?;
+    }
 
     // Map Fmt → the loader's Format.
     let loader_fmt = match from_fmt {
@@ -306,6 +311,19 @@ fn import_to_protium(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<
     super::loader::check_null_values(null_values, loader_fmt)?;
     if let (true, Some(decoder)) = (opts.split, &decoder) {
         return super::split::run(&opts, decoder);
+    }
+
+    // Finding types or encodings takes another pass, and typed files are opened twice.
+    let advice = match from_fmt {
+        Fmt::Csv | Fmt::Json if schema_path.is_some() => None,
+        Fmt::Ber if !optimize => None,
+        Fmt::Csv | Fmt::Json => Some(
+            "Make a schema first with infer-schema or optimize-schema and pass it with --schema",
+        ),
+        _ => Some(super::loader::SAVE_INPUT),
+    };
+    if let Some(advice) = advice {
+        super::loader::check_reads_again(input, advice)?;
     }
 
     // Resolve schema.
@@ -365,14 +383,26 @@ fn import_to_protium(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<
                 );
             }
             writer.finish().context("finalising .protium file")?;
-            Ok(())
+            add_to_catalog(schema, catalog_dir)
         })?;
         Ok(left_out)
     };
-    // The types of BER records come from their ASN.1 modules, not from a sample.
-    let can_widen = schema_path.is_some() && !strict_schema && from_fmt != Fmt::Ber;
-    let widen = || super::widen::widen(input, loader_fmt, &load_opts, &schema);
-    let left_out = if can_widen && !Output::new(output).replaceable() {
+    let replaceable = Output::new(output).replaceable();
+    let may_widen = !strict_schema
+        && match from_fmt {
+            // The types come from the ASN.1 modules, not from a sample.
+            Fmt::Ber => false,
+            // Decimals can have more digits than the file declares.
+            Fmt::Avro | Fmt::Parquet => schema_path.is_some() || replaceable,
+            _ => schema_path.is_some(),
+        };
+    // To find other types, the input is read again.
+    let can_widen = may_widen && !super::loader::reads_once(input);
+    let widen = || {
+        super::widen::widen(input, loader_fmt, &load_opts, &schema)
+            .with_context(|| format!("loading data from '{}'", input.display()))
+    };
+    let left_out = if can_widen && !replaceable {
         // What is written to a pipe cannot be taken back.
         import(&widen()?.unwrap_or(schema.clone()))?
     } else {
@@ -381,6 +411,11 @@ fn import_to_protium(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<
                 Some(wider) => import(&wider)?,
                 None => return Err(e),
             },
+            Err(e) if may_widen && e.is::<super::loader::Misfit>() => bail!(
+                "{e:#}. The type cannot be changed, because '{}' can be read only once. \
+                 Correct the schema, or save the input to a file first",
+                input.display()
+            ),
             result => result?,
         }
     };
@@ -435,8 +470,8 @@ pub fn optimize_sample_rows(stripe_rows: usize) -> usize {
 }
 
 /// Let `write` create the output, and put it in its place when it is complete. After a
-/// failure, `output` is as it was.
-fn write_output(
+/// failure, a file that was there is as it was.
+pub fn write_output(
     output: &Path,
     write: impl FnOnce(&Output) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
@@ -456,13 +491,16 @@ pub struct Output {
 
 impl Output {
     pub fn new(path: &Path) -> Self {
-        // Write through a symbolic link, not over it.
-        let target = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        // Write through symbolic links, not over them.
+        let target = follow_links(path);
         // Pipes and devices cannot be replaced.
-        let replaceable = std::fs::metadata(&target).map_or(true, |m| m.is_file());
+        let replaceable =
+            !is_open(&target) && std::fs::metadata(&target).map_or(true, |m| m.is_file());
         let temporary = target.file_name().filter(|_| replaceable).map(|name| {
-            let name = name.to_string_lossy();
-            target.with_file_name(format!(".{name}.{}.tmp", std::process::id()))
+            // The name can be as long as the system allows, so nothing can be added to it.
+            let hash = blake3::hash(name.as_encoded_bytes()).to_hex();
+            let process = std::process::id();
+            target.with_file_name(format!(".protium-{}-{process}.tmp", &hash[..16]))
         });
         Self {
             path: path.to_owned(),
@@ -476,14 +514,24 @@ impl Output {
         self.temporary.is_some()
     }
 
-    /// Where to write.
-    fn path(&self) -> &Path {
-        self.temporary.as_ref().unwrap_or(&self.target)
+    pub fn create(&self) -> anyhow::Result<File> {
+        self.open()
+            .with_context(|| format!("creating output file '{}'", self.path.display()))
     }
 
-    fn create(&self) -> anyhow::Result<File> {
-        File::create(self.path())
-            .with_context(|| format!("creating output file '{}'", self.path.display()))
+    fn open(&self) -> std::io::Result<File> {
+        if self.target == Path::new("/dev/stdout") {
+            // Opened by its name, the file behind it would be emptied.
+            return Ok(std::io::stdout().as_fd().try_clone_to_owned()?.into());
+        }
+        let Some(temporary) = &self.temporary else {
+            return File::create(&self.target);
+        };
+        // A write-protected file can be replaced, but should not be.
+        match File::options().write(true).open(&self.target) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+            _ => File::create(temporary),
+        }
     }
 
     pub fn commit(mut self) -> anyhow::Result<()> {
@@ -493,8 +541,14 @@ impl Output {
         if let Ok(existing) = std::fs::metadata(&self.target) {
             std::fs::set_permissions(temporary, existing.permissions())?;
         }
-        std::fs::rename(temporary, &self.target)
-            .with_context(|| format!("creating output file '{}'", self.path.display()))?;
+        let moved = match std::fs::rename(temporary, &self.target) {
+            // The file is mounted there, as containers do it. Only its content can change.
+            Err(e) if e.kind() == ErrorKind::ResourceBusy => {
+                std::fs::copy(temporary, &self.target).and_then(|_| std::fs::remove_file(temporary))
+            }
+            result => result,
+        };
+        moved.with_context(|| format!("creating output file '{}'", self.path.display()))?;
         self.temporary = None;
         Ok(())
     }
@@ -509,6 +563,25 @@ impl Drop for Output {
     }
 }
 
+/// The file to which the symbolic links of `path` lead. It does not have to exist yet.
+fn follow_links(path: &Path) -> PathBuf {
+    let mut target = path.to_owned();
+    // Links can lead in a circle. Linux gives up after 40 as well.
+    for _ in 0..40 {
+        match target.read_link() {
+            Ok(link) if !is_open(&target) => target.set_file_name(link),
+            _ => break,
+        }
+    }
+    target
+}
+
+/// Whether `path` stands for a device or for what is open already, such as `/dev/stdout`. The
+/// shell can have opened a file for that, to which other programs write as well.
+fn is_open(path: &Path) -> bool {
+    path.starts_with("/proc") || path.starts_with("/dev") && !path.starts_with("/dev/shm")
+}
+
 pub fn print_written(path: &Path, rows: Option<usize>) {
     match rows {
         Some(rows) => eprintln!("wrote '{}' ({rows} rows)", path.display()),
@@ -516,7 +589,8 @@ pub fn print_written(path: &Path, rows: Option<usize>) {
     }
 }
 
-/// A writer for `output`; with a catalog, the schema is registered there.
+/// A writer for `output`. With a catalog, the file has only the hash of its schema, and
+/// [`add_to_catalog`] must follow.
 pub fn open_writer(
     output: &Output,
     schema: &Schema,
@@ -525,15 +599,26 @@ pub fn open_writer(
 ) -> anyhow::Result<ProtiumWriter<File>> {
     let registry = CoderRegistry::default();
     let file = output.create()?;
-    let writer = if let Some(dir) = catalog_dir {
-        Catalog::open(dir)
-            .with_context(|| format!("opening catalog at '{}'", dir.display()))?
-            .open_writer(file, schema.clone(), &registry)
-            .context("initialising catalog-mode ProtiumWriter")?
-    } else {
-        ProtiumWriter::new(file, schema.clone(), &registry).context("initialising ProtiumWriter")?
+    let writer = match catalog_dir {
+        Some(_) => schema_hash(schema).and_then(|hash| {
+            ProtiumWriter::with_catalog_ref(file, schema.clone(), hash, &registry)
+        }),
+        None => ProtiumWriter::new(file, schema.clone(), &registry),
     };
+    let writer = writer.with_context(|| format!("writing '{}'", output.path.display()))?;
     writer.with_bloom_filters(bloom).context("--bloom")
+}
+
+/// Add the schema of a file to the catalog, if there is one: after the file is complete, so
+/// that a failure leaves the catalog as it was, and before [`Output::commit`], so that
+/// nobody sees a file without its schema.
+pub fn add_to_catalog(schema: &Schema, catalog_dir: Option<&Path>) -> anyhow::Result<()> {
+    if let Some(dir) = catalog_dir {
+        Catalog::open(dir)
+            .and_then(|catalog| catalog.add_schema(schema))
+            .with_context(|| format!("adding the schema to the catalog '{}'", dir.display()))?;
+    }
+    Ok(())
 }
 
 pub fn write_columns(
@@ -560,26 +645,7 @@ fn export_protium(
     csv_strict: bool,
     delimiter: u8,
 ) -> anyhow::Result<()> {
-    // Open the .protium file.
-    let file = File::open(input)
-        .with_context(|| format!("opening .protium file '{}'", input.display()))?;
-    let registry = CoderRegistry::default();
-    let mut reader = if let Some(cat_dir) = catalog_dir {
-        // Catalog mode: use resolver so catalog-mode inputs are readable.
-        let catalog = Catalog::open(cat_dir)
-            .with_context(|| format!("opening catalog at '{}'", cat_dir.display()))?;
-        ProtiumReader::new_with_resolver(file, &registry, catalog.resolver()).with_context(
-            || {
-                format!(
-                    "reading .protium file '{}' with catalog resolver",
-                    input.display()
-                )
-            },
-        )?
-    } else {
-        ProtiumReader::new(file, &registry)
-            .with_context(|| format!("reading .protium file '{}'", input.display()))?
-    };
+    let mut reader = super::reader::open(input, catalog_dir)?;
 
     let schema = reader.schema().clone();
     let columns: HashMap<String, protium::LogicalColumn> = reader
@@ -611,7 +677,8 @@ fn export_protium(
                 bail!("convert: .avsc files have only a schema and no rows; use --to avro");
             }
             Fmt::Avro => {
-                protium::schema::write_avro_data(out.path(), &schema, &columns)
+                let out_file = out.create()?;
+                protium::schema::write_avro(&schema, &columns, out_file)
                     .with_context(|| format!("writing Avro to '{}'", output.display()))?;
             }
             Fmt::Ber => bail!("convert: writing BER is not supported"),
@@ -620,8 +687,39 @@ fn export_protium(
         Ok(())
     })?;
 
+    if matches!(to_fmt, Fmt::Csv | Fmt::Json) {
+        let is_json = to_fmt == Fmt::Json;
+        let names = schema.columns.iter().map(|spec| spec.name.as_str());
+        let names = names.filter(|&name| columns.get(name).is_some_and(|c| loses_nan(c, is_json)));
+        let names: Vec<&str> = names.collect();
+        if !names.is_empty() {
+            eprintln!(
+                "warning: null instead of NaN and infinity, which JSON does not have: {}",
+                names.join(", ")
+            );
+        }
+    }
     eprintln!("wrote '{}'", output.display());
     Ok(())
+}
+
+/// Whether `column` has NaN or infinity in a place where the output has JSON: everywhere if
+/// `is_json`, otherwise in the lists, maps and unions of a CSV file.
+fn loses_nan(column: &LogicalColumn, is_json: bool) -> bool {
+    use LogicalColumn as C;
+    let any = |columns: &[(String, C)], is_json| columns.iter().any(|(_, c)| loses_nan(c, is_json));
+    match column {
+        C::Primitive(ColumnData::F16(v)) => is_json && v.iter().any(|x| !x.is_finite()),
+        C::Primitive(ColumnData::F32(v)) => is_json && v.iter().any(|x| !x.is_finite()),
+        C::Primitive(ColumnData::F64(v)) => is_json && v.iter().any(|x| !x.is_finite()),
+        C::Nullable { value, .. } => loses_nan(value, is_json),
+        C::Dictionary { dictionary, .. } => loses_nan(dictionary, is_json),
+        C::Struct { fields } => any(fields, is_json),
+        C::List { values, .. } => loses_nan(values, true),
+        C::Map { keys, values, .. } => loses_nan(keys, true) || loses_nan(values, true),
+        C::Union { variants, .. } => any(variants, true),
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------

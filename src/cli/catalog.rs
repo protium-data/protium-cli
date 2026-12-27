@@ -5,15 +5,16 @@
 use std::path::Path;
 
 use anyhow::Context;
-use protium::catalog::Catalog;
+
+use super::reader::open_catalog;
+use super::stdout::print;
 
 /// Run `protium catalog list <DIR>`.
 ///
 /// Prints one BLAKE3 hash per line (64 lowercase hex chars), sorted
 /// lexicographically for deterministic output.
 pub fn run_list(dir: &Path) -> anyhow::Result<()> {
-    let catalog =
-        Catalog::open(dir).with_context(|| format!("opening catalog at '{}'", dir.display()))?;
+    let catalog = open_catalog(dir)?;
 
     let mut hashes = catalog
         .list_schemas()
@@ -23,10 +24,11 @@ pub fn run_list(dir: &Path) -> anyhow::Result<()> {
     // filesystem-order which is not stable across platforms.
     hashes.sort_by_key(|h| h.to_hex().to_string());
 
-    for hash in &hashes {
-        println!("{}", hash.to_hex());
-    }
-    Ok(())
+    print(|out| {
+        hashes
+            .iter()
+            .try_for_each(|hash| writeln!(out, "{}", hash.to_hex()))
+    })
 }
 
 /// Run `protium catalog verify <DIR>`.
@@ -34,8 +36,7 @@ pub fn run_list(dir: &Path) -> anyhow::Result<()> {
 /// On success prints `OK: {n} schema(s) registered — {dir}` and exits 0.
 /// On inconsistency propagates the error (non-zero exit via main's error handler).
 pub fn run_verify(dir: &Path) -> anyhow::Result<()> {
-    let catalog =
-        Catalog::open(dir).with_context(|| format!("opening catalog at '{}'", dir.display()))?;
+    let catalog = open_catalog(dir)?;
 
     catalog
         .verify_consistency()
@@ -46,6 +47,5 @@ pub fn run_verify(dir: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("listing schemas in '{}'", dir.display()))?
         .len();
 
-    println!("OK: {n} schema(s) registered — {}", dir.display());
-    Ok(())
+    print(|out| writeln!(out, "OK: {n} schema(s) registered — {}", dir.display()))
 }

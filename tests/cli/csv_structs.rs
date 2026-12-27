@@ -6,7 +6,7 @@
 //! 3. Nullable<Struct> emits empty cells for all sub-columns when null.
 //! 4. Mixed Struct + List: Struct flattens, List JSON-stringifies.
 //! 5. A flat schema produces one CSV column per column.
-//! 6. --csv-strict errors on List columns.
+//! 6. --csv-strict errors on List columns, also inside of other types.
 //! 7. --csv-strict accepts pure-Struct schemas (no error).
 //!
 //! Plus unit tests for `write_csv_with_options` directly.
@@ -717,6 +717,133 @@ mod unit {
         assert!(result.is_err(), "expected error in strict mode");
         let msg = result.unwrap_err().to_string();
         assert!(msg.contains("Map"), "error should name the type: {msg}");
+    }
+
+    /// The error of a strict export of one column of type `lt`, if there is one. The column
+    /// has no rows.
+    fn strict_error(lt: LogicalType) -> Option<String> {
+        fn empty(lt: &LogicalType) -> LogicalColumn {
+            match lt {
+                LogicalType::Nullable { inner } => LogicalColumn::Nullable {
+                    present: vec![],
+                    value: Box::new(empty(inner)),
+                },
+                LogicalType::Dictionary { inner } => LogicalColumn::Dictionary {
+                    indices: vec![],
+                    dictionary: Box::new(empty(inner)),
+                },
+                LogicalType::List { inner } => LogicalColumn::List {
+                    offsets: vec![0],
+                    values: Box::new(empty(inner)),
+                },
+                LogicalType::Map { key, value } => LogicalColumn::Map {
+                    offsets: vec![0],
+                    keys: Box::new(empty(key)),
+                    values: Box::new(empty(value)),
+                },
+                LogicalType::Union { variants } => LogicalColumn::Union {
+                    tags: vec![],
+                    variants: variants
+                        .iter()
+                        .map(|(name, lt)| (name.clone(), empty(lt)))
+                        .collect(),
+                },
+                LogicalType::Struct { fields } => LogicalColumn::Struct {
+                    fields: fields
+                        .iter()
+                        .map(|f| (f.name.clone(), empty(&f.logical_type)))
+                        .collect(),
+                },
+                LogicalType::Primitive { .. } => LogicalColumn::Primitive(ColumnData::I64(vec![])),
+                LogicalType::Utf8 => LogicalColumn::utf8(Vec::<String>::new()).unwrap(),
+                other => panic!("not needed here: {other:?}"),
+            }
+        }
+        let columns = HashMap::from([("v".to_string(), empty(&lt))]);
+        let schema = Schema::new(vec![ColumnSpec::new("v", lt, vec![])]);
+        let opts = CsvWriteOptions {
+            strict: true,
+            ..CsvWriteOptions::default()
+        };
+        write_csv_with_options(&schema, &columns, Vec::new(), &opts)
+            .err()
+            .map(|e| e.to_string())
+    }
+
+    #[test]
+    fn unit_strict_finds_nested_values_inside_of_other_types() {
+        let number = || LogicalType::Primitive {
+            data_type: protium::DataType::I64,
+        };
+        let nullable = |inner| LogicalType::Nullable {
+            inner: Box::new(inner),
+        };
+        let dictionary = |inner| LogicalType::Dictionary {
+            inner: Box::new(inner),
+        };
+        let list = || LogicalType::List {
+            inner: Box::new(number()),
+        };
+        let map = || LogicalType::Map {
+            key: Box::new(LogicalType::Utf8),
+            value: Box::new(number()),
+        };
+        let union = || LogicalType::Union {
+            variants: vec![("n".into(), number()), ("s".into(), LogicalType::Utf8)],
+        };
+        let record = |inner| LogicalType::Struct {
+            fields: vec![FieldSpec::new("f", inner, vec![])],
+        };
+        for (lt, column, kind) in [
+            (nullable(list()), "v", "List"),
+            (nullable(map()), "v", "Map"),
+            (nullable(union()), "v", "Union"),
+            (dictionary(list()), "v", "List"),
+            (nullable(dictionary(map())), "v", "Map"),
+            (record(list()), "v.f", "List"),
+            (record(nullable(union())), "v.f", "Union"),
+            (nullable(record(nullable(map()))), "v.f", "Map"),
+            (record(record(dictionary(list()))), "v.f.f", "List"),
+            // These structs are not flattened.
+            (dictionary(record(number())), "v", "Struct"),
+            (nullable(nullable(record(number()))), "v", "Struct"),
+        ] {
+            let error = strict_error(lt.clone()).unwrap_or_else(|| panic!("no error for {lt:?}"));
+            assert!(error.contains("strict mode"), "{error}");
+            assert!(
+                error.contains(&format!("column '{column}' has type {kind} ")),
+                "{error}"
+            );
+        }
+        for lt in [
+            nullable(dictionary(LogicalType::Utf8)),
+            nullable(record(nullable(record(nullable(number()))))),
+        ] {
+            assert_eq!(strict_error(lt), None);
+        }
+    }
+
+    /// The names of the fields of a struct get a dot, and a column can have one too.
+    #[test]
+    fn unit_two_csv_columns_with_the_same_name_are_an_error() {
+        let export = |other: &str| {
+            let (mut schema, mut cols) = addr_struct_schema();
+            let encodings = field_enc_utf8();
+            schema
+                .columns
+                .push(ColumnSpec::new(other, LogicalType::Utf8, encodings));
+            let texts = LogicalColumn::utf8(["a", "b"]).unwrap();
+            cols.insert(other.to_string(), texts);
+            write_csv(&schema, &cols, Vec::new())
+        };
+        let error = export("addr.zip").unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "schema column 'addr.zip': two columns would have this name in a CSV file, where \
+             the fields of a struct are columns with a dot in the name; use JSON or Parquet \
+             instead"
+        );
+        export("addr.city").unwrap();
     }
 
     #[test]

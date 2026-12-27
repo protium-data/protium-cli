@@ -34,12 +34,12 @@
 //! - **Avro** — `apache_avro::Reader` iterates one record at a time (one OCF
 //!   block buffered internally); true streaming.
 //! - **BER** — one record at a time; true streaming.
-//! - **JSON-array** (`[{…}, …]` top-level array) — falls back to in-memory
-//!   load + `LogicalColumn::slice` chunking; the parse model requires the full
-//!   document in memory.  This fallback is documented in the function's doc
-//!   comment.
+//! - **JSON array** (`[{…}, …]` at the top level) — one record at a time, but the text of
+//!   the whole file is in memory.
 
 use std::collections::{BTreeSet, HashMap};
+use std::io::BufReader;
+use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -47,9 +47,10 @@ use anyhow::{Context, anyhow, bail};
 use protium::optimizer::reshape_to_schema_type;
 use protium::schema::asn1::{BerDecoder, BerReader};
 use protium::schema::csv::CsvInferOptions;
+use protium::schema::json::for_each_record;
 use protium::{
-    ColumnData, DataType, FieldSpec, I256, LogicalColumn, LogicalType, Schema, StringColumn,
-    TimeUnit, f16,
+    ColumnData, ColumnSpec, DataType, DateUnit, FieldSpec, I256, LogicalColumn, LogicalType,
+    Schema, StringColumn, TimeUnit, f16,
 };
 
 use super::stats::fmt_logical_type;
@@ -151,6 +152,28 @@ pub fn detect_format(path: &Path) -> anyhow::Result<Format> {
         ),
     }
 }
+
+/// Whether `input` can be read only once, like a pipe. On macOS, everybody who opens
+/// `/dev/stdin` gets the same position in the file, also if it is an ordinary one.
+pub fn reads_once(input: &Path) -> bool {
+    let of_shell = |path: &Path| cfg!(target_os = "macos") && path.starts_with("/dev");
+    let special = std::fs::metadata(input).is_ok_and(|m| !m.is_file() && !m.is_dir());
+    special || of_shell(input) || input.canonicalize().is_ok_and(|path| of_shell(&path))
+}
+
+/// Fail if `input` can be read only once, for what takes more. `advice` is what to do then.
+pub fn check_reads_again(input: &Path, advice: &str) -> anyhow::Result<()> {
+    if reads_once(input) {
+        bail!(
+            "'{}' is a pipe or a device, which can be read only once. {advice}",
+            input.display()
+        );
+    }
+    Ok(())
+}
+
+/// The advice if only an ordinary file will do.
+pub const SAVE_INPUT: &str = "Save it to a file first";
 
 // ---------------------------------------------------------------------------
 // Schema inference
@@ -266,17 +289,8 @@ pub fn load_data_sample(
 
 /// Streaming loader: reads `chunk_rows` rows at a time and invokes `on_chunk`
 /// with each chunk's `LoadedData`.  Peak memory is
-/// `O(chunk_rows × column_count)` for formats that support row-at-a-time
-/// iteration (CSV, Parquet, NDJSON, Avro).
-///
-/// # JSON-array fallback
-///
-/// When the input is a top-level JSON array (`[{…}, {…}, …]`) the whole file
-/// must be parsed before any record is available (no SAX parser is used).  In
-/// that case this function falls back to an in-memory load followed by
-/// `LogicalColumn::slice` chunking.  The peak memory footprint is the same as
-/// `load_data` for JSON-array inputs — only true NDJSON gets the
-/// bounded-memory guarantee.
+/// `O(chunk_rows × column_count)`, plus the text of the file if it is a JSON array
+/// (`[{…}, {…}, …]`).
 ///
 /// # Errors
 ///
@@ -296,11 +310,11 @@ pub fn load_data_chunked(
             let lt = &spec.logical_type;
             let column = values.into_column(lt).map_err(|(values, e)| {
                 match values.misfit(lt, chunk.first_row) {
-                    Some(misfit) => anyhow!(
+                    Some(misfit) => anyhow!(Misfit(format!(
                         "column '{}' does not fit its type {}: {misfit}",
                         spec.name,
                         fmt_logical_type(lt),
-                    ),
+                    ))),
                     None => e.context(format!("converting column '{}'", spec.name)),
                 }
             })?;
@@ -308,12 +322,13 @@ pub fn load_data_chunked(
         });
         on_chunk(columns.collect::<anyhow::Result<_>>()?)
     };
-    match fmt {
-        Format::Ber => load_ber_data_chunked(input, schema, chunk_rows, opts.ber()?, on_chunk)
-            .map(|()| Vec::new()),
-        _ => read_chunks(input, fmt, schema, chunk_rows, opts, &mut convert),
-    }
+    read_chunks(input, fmt, schema, chunk_rows, opts, &mut convert)
 }
+
+/// The error for a value that does not fit the type of its column.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Misfit(String);
 
 /// Rows of an input before they get the types of a schema.
 pub struct RawChunk {
@@ -327,7 +342,7 @@ pub struct RawChunk {
 pub enum Values {
     /// Text, and the texts that mean null.
     Text(StringColumn, Rc<[String]>),
-    Json(Vec<serde_json::Value>),
+    Json(JsonColumn),
     Typed(LogicalType, LogicalColumn),
     /// The input does not have the column. It has this many rows.
     Missing(usize),
@@ -343,8 +358,13 @@ impl Values {
     pub fn read(&self, lt: &LogicalType) -> anyhow::Result<LogicalColumn> {
         match self {
             Self::Text(values, nulls) => strings_to_logical_column(values, lt, nulls),
-            Self::Json(values) => json_values_to_logical_column(values, lt),
-            Self::Typed(from, column) => convert_column(column.clone(), from, lt),
+            Self::Json(values) => json_refs_to_logical_column(&values.rows(), lt),
+            Self::Typed(from, column) => {
+                let column = convert_column(column.clone(), from, lt)?;
+                // A file can have decimals with more digits than their type allows.
+                column.validate(lt)?;
+                Ok(column)
+            }
             Self::Missing(rows) => missing_column(*rows, lt),
         }
     }
@@ -363,7 +383,7 @@ impl Values {
     fn rows(&self) -> usize {
         match self {
             Self::Text(values, _) => values.len(),
-            Self::Json(values) => values.len(),
+            Self::Json(values) => values.present.len(),
             Self::Typed(_, column) => column.row_count(),
             Self::Missing(rows) => *rows,
         }
@@ -373,7 +393,7 @@ impl Values {
         let range = start..start + rows;
         Some(match self {
             Self::Text(values, nulls) => Self::Text(values.slice(range)?, Rc::clone(nulls)),
-            Self::Json(values) => Self::Json(values.get(range)?.to_vec()),
+            Self::Json(values) => Self::Json(values.slice(range)?),
             Self::Typed(lt, column) => Self::Typed(lt.clone(), column.slice(start, rows).ok()?),
             Self::Missing(_) => Self::Missing(rows),
         })
@@ -401,12 +421,8 @@ impl Values {
         }
         let text = match value {
             Self::Text(values, _) => values.get(0).map(|v| format!("{v:?}")),
-            Self::Json(values) => values.first().map(ToString::to_string),
-            Self::Typed(_, LogicalColumn::Nullable { present, .. }) if present == [false] => {
-                Some("null".into())
-            }
-            Self::Typed(_, LogicalColumn::Nullable { value, .. }) => as_text(&value),
-            Self::Typed(_, column) => as_text(&column),
+            Self::Json(values) => values.rows().first().map(ToString::to_string),
+            Self::Typed(from, column) => as_text(&column, &from).or_else(|| as_json(column, from)),
             Self::Missing(_) => None,
         };
         let mut text = text.unwrap_or("another type".into());
@@ -418,14 +434,78 @@ impl Values {
     }
 }
 
-/// The only value of a column, for a message.
-fn as_text(column: &LogicalColumn) -> Option<String> {
-    let texts = numbers_or_text(column)?;
-    let text = texts.iter().next()?;
-    Some(match column {
-        LogicalColumn::Utf8(_) | LogicalColumn::Binary(_) => format!("{text:?}"),
-        _ => text.to_owned(),
-    })
+/// The values that JSON objects have for a column. Objects without it, or with null, need only
+/// a flag.
+#[derive(Clone, Default)]
+pub struct JsonColumn {
+    present: Vec<bool>,
+    values: Vec<serde_json::Value>,
+}
+
+impl JsonColumn {
+    /// Set the value of a row after those that have one.
+    fn set(&mut self, row: usize, value: serde_json::Value) {
+        if !value.is_null() {
+            self.present.resize(row, false);
+            self.present.push(true);
+            self.values.push(value);
+        }
+    }
+
+    /// The values of all rows.
+    fn rows(&self) -> Vec<&serde_json::Value> {
+        let mut values = self.values.iter();
+        let rows = self.present.iter().map(|&present| match present {
+            true => values.next().unwrap_or(&serde_json::Value::Null),
+            false => &serde_json::Value::Null,
+        });
+        rows.collect()
+    }
+
+    fn slice(&self, rows: Range<usize>) -> Option<Self> {
+        let count = |flags: &[bool]| flags.iter().filter(|&&present| present).count();
+        let start = count(self.present.get(..rows.start)?);
+        let present = self.present.get(rows)?;
+        let values = self.values.get(start..start + count(present))?;
+        Some(Self {
+            present: present.to_vec(),
+            values: values.to_vec(),
+        })
+    }
+}
+
+/// The only value of a column of type `lt`, for a message.
+fn as_text(column: &LogicalColumn, lt: &LogicalType) -> Option<String> {
+    use LogicalType as T;
+    let decimal = |value: Option<I256>, scale| value.map(|v| v.to_decimal_string(scale));
+    match (column, lt) {
+        (LogicalColumn::Nullable { present, .. }, _) if *present == [false] => Some("null".into()),
+        (LogicalColumn::Nullable { value, .. }, T::Nullable { inner }) => as_text(value, inner),
+        (LogicalColumn::Decimal128 { values }, T::Decimal128 { scale, .. }) => {
+            decimal(values.first().map(|&v| v.into()), *scale)
+        }
+        (LogicalColumn::Decimal256 { values }, T::Decimal256 { scale, .. }) => {
+            decimal(values.first().copied(), *scale)
+        }
+        _ => {
+            let texts = numbers_or_text(column)?;
+            let text = texts.iter().next()?;
+            Some(match column {
+                LogicalColumn::Utf8(_) | LogicalColumn::Binary(_) => format!("{text:?}"),
+                _ => text.to_owned(),
+            })
+        }
+    }
+}
+
+/// Like [`as_text`], for types that have other types inside.
+fn as_json(column: LogicalColumn, lt: LogicalType) -> Option<String> {
+    let schema = Schema::new(vec![ColumnSpec::new("", lt, Vec::new())]);
+    let columns = HashMap::from([(String::new(), column)]);
+    let mut json = Vec::new();
+    protium::schema::json::write_json(&schema, &columns, &mut json).ok()?;
+    let record: serde_json::Value = serde_json::from_slice(&json).ok()?;
+    Some(record.get("")?.to_string())
 }
 
 /// Read `chunk_rows` rows at a time. Returns the columns and fields of the input that
@@ -443,7 +523,7 @@ pub fn read_chunks(
         Format::Parquet => read_parquet_chunks(input, schema, chunk_rows, on_chunk),
         Format::Json => read_json_chunks(input, schema, chunk_rows, on_chunk),
         Format::Avro => read_avro_chunks(input, schema, chunk_rows, on_chunk),
-        Format::Ber => bail!("the types of BER records come from their ASN.1 modules"),
+        Format::Ber => read_ber_chunks(input, schema, chunk_rows, opts.ber()?, on_chunk),
         Format::AvroSchema => bail!(
             "Avro schema files (.avsc) contain no row data; use a CSV/JSON/Parquet/Avro input"
         ),
@@ -461,19 +541,20 @@ fn read_csv_chunks(
     opts: &CsvInferOptions,
     on_chunk: &mut dyn FnMut(RawChunk) -> anyhow::Result<()>,
 ) -> anyhow::Result<Vec<String>> {
-    let mut rdr = csv::ReaderBuilder::new()
-        .has_headers(true)
-        .flexible(true)
-        .delimiter(opts.delimiter)
-        .from_path(path)
+    let file = std::fs::File::open(path)
         .with_context(|| format!("opening CSV file '{}'", path.display()))?;
+    let mut rdr = protium::schema::csv::reader(file, opts.delimiter, true)?;
 
     let headers = protium::schema::csv::column_names(rdr.headers().context("reading CSV headers")?);
-    let hdr_map: HashMap<&str, usize> = headers
-        .iter()
-        .enumerate()
-        .map(|(i, h)| (h.as_str(), i))
-        .collect();
+    let mut hdr_map: HashMap<&str, usize> = HashMap::new();
+    for (i, name) in headers.iter().enumerate() {
+        if hdr_map.insert(name, i).is_some() && schema.column(name).is_some() {
+            bail!(
+                "the first line has the column '{name}' more than once. Give every column \
+                 a name of its own"
+            );
+        }
+    }
 
     // Use a saturating initial capacity so that chunk_rows = usize::MAX (the
     // "load everything" sentinel used by load_data_for_fmt) doesn't overflow.
@@ -499,14 +580,18 @@ fn read_csv_chunks(
         })
     };
 
-    for (row_idx, result) in rdr.records().enumerate() {
-        let record = result.with_context(|| format!("reading CSV row {}", row_idx + 1))?;
+    let mut record = csv::StringRecord::new();
+    while rdr
+        .read_record(&mut record)
+        .with_context(|| format!("reading CSV row {}", first_row + rows + 1))?
+    {
+        rows += 1;
+        protium::schema::csv::check_fields(first_row + rows, &record, headers.len())?;
         for (values, place) in raw.iter_mut().zip(&places) {
             if let Some(i) = *place {
                 values.push(record.get(i).unwrap_or(""))?;
             }
         }
-        rows += 1;
         if rows == chunk_rows {
             emit(std::mem::replace(&mut raw, empty()), first_row, rows)?;
             first_row += rows;
@@ -577,6 +662,11 @@ fn fields_left_out(from: &Schema, to: &Schema) -> Vec<String> {
             | (T::Map { value: from, .. }, T::Map { value: to, .. }) => {
                 compare(from, to, path, left_out);
             }
+            (T::Union { variants: from }, T::Union { variants: to }) => {
+                for ((name, from), (_, to)) in from.iter().zip(to) {
+                    compare(from, to, &format!("{path}.{name}"), left_out);
+                }
+            }
             (T::Struct { fields: from }, T::Struct { fields: to }) => {
                 for field in from {
                     let path = format!("{path}.{}", field.name);
@@ -632,9 +722,22 @@ fn convert_column(
         | (column, T::Utf8, T::Utf8)
         | (column, T::Binary, T::Binary) => column,
         (column, T::Date { unit: a }, T::Date { unit: b }) if a == b => column,
-        (column, T::Decimal128 { scale: a, .. }, T::Decimal128 { scale: b, .. }) if a == b => {
-            column
-        }
+        (
+            column,
+            T::Decimal128 { precision, scale },
+            T::Decimal128 {
+                precision: p,
+                scale: s,
+            },
+        )
+        | (
+            column,
+            T::Decimal256 { precision, scale },
+            T::Decimal256 {
+                precision: p,
+                scale: s,
+            },
+        ) if scale == s && precision <= p => column,
         (column, T::Datetime { unit: a, .. }, T::Datetime { unit: b, .. })
         | (column, T::Time { unit: a }, T::Time { unit: b })
         | (column, T::Duration { unit: a }, T::Duration { unit: b })
@@ -658,9 +761,6 @@ fn convert_column(
             LogicalColumn::Duration {
                 values: change_unit(values, *a, *b)?,
             }
-        }
-        (column, T::Decimal256 { scale: a, .. }, T::Decimal256 { scale: b, .. }) if a == b => {
-            column
         }
         (column, T::Uuid, T::Uuid) => column,
         (LogicalColumn::Uuid(values), _, T::Binary) => {
@@ -759,20 +859,37 @@ fn convert_column(
             LogicalColumn::Struct { fields }
         }
 
+        (
+            LogicalColumn::Union { tags, variants },
+            T::Union { variants: from },
+            T::Union { variants: to },
+        ) if from.iter().map(|v| &v.0).eq(to.iter().map(|v| &v.0)) => {
+            let variants = variants.into_iter().zip(from.iter().zip(to));
+            let variants = variants.map(|((name, column), (from, to))| {
+                Ok((name, convert_column(column, &from.1, &to.1)?))
+            });
+            LogicalColumn::Union {
+                tags,
+                variants: variants.collect::<anyhow::Result<_>>()?,
+            }
+        }
+
+        (column @ LogicalColumn::Primitive(_), _, T::Date { unit }) => {
+            let numbers = numbers_or_text(&column).context("not numbers")?;
+            let days = numbers.iter().map(|number| days_since_1970(number, *unit));
+            let days: Option<_> = days.collect();
+            dates(days.context("the numbers are not dates")?, *unit)
+        }
         (LogicalColumn::Utf8(strings), _, T::Binary) => LogicalColumn::Binary(strings.into()),
         (LogicalColumn::Decimal128 { values }, T::Decimal128 { scale, .. }, to)
             if !matches!(to, T::Utf8) =>
         {
-            let strings =
-                StringColumn::from_values(values.iter().map(|v| format!("{v}e-{scale}")))?;
-            strings_to_logical_column(&strings, to, &[])?
+            strings_to_logical_column(&decimals_as_text(&values, *scale, to)?, to, &[])?
         }
         (LogicalColumn::Decimal256 { values }, T::Decimal256 { scale, .. }, to)
             if !matches!(to, T::Utf8) =>
         {
-            let strings =
-                StringColumn::from_values(values.iter().map(|v| format!("{v}e-{scale}")))?;
-            strings_to_logical_column(&strings, to, &[])?
+            strings_to_logical_column(&decimals_as_text(&values, *scale, to)?, to, &[])?
         }
         (column, from, to) => {
             let strings = numbers_or_text(&column)
@@ -786,9 +903,10 @@ fn convert_column(
                                 | T::Duration { .. }
                         )
                     };
-                    // The numbers mean something else as another kind of time, and
-                    // nothing as text.
-                    !(time(from) && (time(to) || matches!(to, T::Utf8)))
+                    // The numbers of a time mean something else as another kind of time,
+                    // and nothing as text. The digits of a number are not those of bytes.
+                    let other_time = time(from) && (time(to) || matches!(to, T::Utf8));
+                    !other_time && !matches!(to, T::Binary)
                 })
                 .with_context(|| format!("cannot convert {from:?} to {to:?}"))?;
             strings_to_logical_column(&strings, to, &[])?
@@ -869,6 +987,22 @@ fn numbers_or_text(column: &LogicalColumn) -> Option<StringColumn> {
     }
 }
 
+/// Decimals as text that [`strings_to_logical_column`] can read as type `to`. They have an
+/// exponent, which only decimals and floats take. Whole numbers for floats are without one,
+/// because they must be exact.
+fn decimals_as_text(
+    values: &[impl std::fmt::Display],
+    scale: u8,
+    to: &LogicalType,
+) -> anyhow::Result<StringColumn> {
+    let is_float = matches!(to, LogicalType::Primitive { data_type } if data_type.is_float());
+    let texts = values.iter().map(|value| match scale {
+        0 if is_float => value.to_string(),
+        _ => format!("{value}e-{scale}"),
+    });
+    Ok(StringColumn::from_values(texts)?)
+}
+
 // When the parquet feature is not enabled, Parquet loading is unsupported.
 // (In practice the `cli` feature always enables `schema-parquet`; this stub
 // exists solely to keep the module compilable in hypothetical partial-feature
@@ -887,7 +1021,7 @@ fn read_parquet_chunks(
 }
 
 // ---------------------------------------------------------------------------
-// NDJSON chunked loader
+// JSON chunked loader
 // ---------------------------------------------------------------------------
 
 fn read_json_chunks(
@@ -896,110 +1030,54 @@ fn read_json_chunks(
     chunk_rows: usize,
     on_chunk: &mut dyn FnMut(RawChunk) -> anyhow::Result<()>,
 ) -> anyhow::Result<Vec<String>> {
-    use std::io::{BufRead, BufReader};
-
     let file = std::fs::File::open(path)
         .with_context(|| format!("opening JSON file '{}'", path.display()))?;
 
-    // Peek at the first non-whitespace byte to detect array vs NDJSON.
-    let content_peek = {
-        let mut buf = BufReader::new(&file);
-        let mut line = String::new();
-        // Read enough bytes to find the first non-whitespace character.
-        loop {
-            line.clear();
-            let n = buf
-                .read_line(&mut line)
-                .with_context(|| format!("reading JSON file '{}'", path.display()))?;
-            if n == 0 {
-                break;
-            }
-            if line.trim().starts_with('[') || !line.trim().is_empty() {
-                break;
-            }
-        }
-        line.trim().starts_with('[')
-    };
-
-    let mut left_out = BTreeSet::new();
+    let names = schema.columns.iter().map(|spec| spec.name.as_str());
+    let places: HashMap<&str, usize> = names.zip(0..).collect();
+    let empty = || vec![JsonColumn::default(); places.len()];
+    let mut raw = empty();
+    let mut rows = 0;
     let mut first_row = 0;
-    let mut emit = |records: &[serde_json::Map<String, serde_json::Value>]| {
-        // How many fields of every record the schema has.
-        let mut known = vec![0; records.len()];
-        let mut columns = Vec::with_capacity(schema.columns.len());
-        for spec in &schema.columns {
-            let values = records.iter().zip(&mut known).map(|(record, known)| {
-                let value = record.get(&spec.name)?;
-                *known += 1;
-                json_fields_left_out(value, &spec.logical_type, &spec.name, &mut left_out);
-                Some(value.clone())
-            });
-            columns.push(Values::Json(
-                values.map(Option::unwrap_or_default).collect(),
-            ));
+    let mut left_out = BTreeSet::new();
+    let mut emit = |mut raw: Vec<JsonColumn>, first_row, rows| {
+        for column in &mut raw {
+            // The last objects may not have it.
+            column.present.resize(rows, false);
         }
-        for (record, known) in records.iter().zip(known) {
-            if known < record.len() {
-                let names = record.keys().filter(|name| schema.column(name).is_none());
-                left_out.extend(names.cloned());
-            }
-        }
-        let chunk = RawChunk { first_row, columns };
-        first_row += records.len();
-        on_chunk(chunk)
+        let columns = raw.into_iter().map(Values::Json).collect();
+        on_chunk(RawChunk { first_row, columns })
     };
 
-    if content_peek {
-        // JSON-array fallback: the whole document must be parsed before any
-        // record is available (no SAX parser is used).
-        let content = std::fs::read_to_string(path)
-            .with_context(|| format!("reading JSON file '{}'", path.display()))?;
-        let records = parse_json_records(&content)
-            .with_context(|| format!("loading JSON array from '{}'", path.display()))?;
-        if records.is_empty() {
-            emit(&[])?;
+    for_each_record(BufReader::new(file), Some(schema), usize::MAX, |record| {
+        for (i, (name, value)) in record.into_iter().enumerate() {
+            // Most records have their fields in the order of the columns.
+            let place = match schema.columns.get(i) {
+                Some(spec) if spec.name == name => i,
+                _ => match places.get(name.as_str()) {
+                    Some(place) => *place,
+                    None => {
+                        left_out.insert(name);
+                        continue;
+                    }
+                },
+            };
+            let lt = &schema.columns[place].logical_type;
+            json_fields_left_out(&value, lt, &name, &mut left_out);
+            raw[place].set(rows, value);
         }
-        for records in records.chunks(chunk_rows.max(1)) {
-            emit(records)?;
+        rows += 1;
+        if rows == chunk_rows {
+            emit(std::mem::replace(&mut raw, empty()), first_row, rows)?;
+            first_row += rows;
+            rows = 0;
         }
-        return Ok(left_out.into_iter().collect());
-    }
-
-    // NDJSON: line-at-a-time streaming.
-    let file2 = std::fs::File::open(path)
-        .with_context(|| format!("opening JSON file '{}'", path.display()))?;
-    let reader = BufReader::new(file2);
-
-    // Use a saturating initial capacity so that chunk_rows = usize::MAX (the
-    // "load everything" sentinel used by load_data_for_fmt) doesn't overflow.
-    let cap = chunk_rows.min(4096);
-    let mut chunk_records: Vec<serde_json::Map<String, serde_json::Value>> =
-        Vec::with_capacity(cap);
-    let mut any_chunk_emitted = false;
-
-    for (line_idx, line_result) in reader.lines().enumerate() {
-        let line = line_result
-            .with_context(|| format!("reading line {} of '{}'", line_idx + 1, path.display()))?;
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let v: serde_json::Value = serde_json::from_str(line)
-            .with_context(|| format!("NDJSON parse error at line {}", line_idx + 1))?;
-        match v {
-            serde_json::Value::Object(m) => chunk_records.push(m),
-            _ => anyhow::bail!("NDJSON line {} is not an object", line_idx + 1),
-        }
-        if chunk_records.len() == chunk_rows {
-            emit(&chunk_records)?;
-            chunk_records.clear();
-            any_chunk_emitted = true;
-        }
-    }
+        anyhow::Ok(())
+    })?;
     // Flush the final partial chunk (or, for zero-row files, emit one empty
     // chunk so that load_data_for_fmt always receives at least one LoadedData).
-    if !chunk_records.is_empty() || !any_chunk_emitted {
-        emit(&chunk_records)?;
+    if rows > 0 || first_row == 0 {
+        emit(raw, first_row, rows)?;
     }
     Ok(left_out.into_iter().collect())
 }
@@ -1026,13 +1104,14 @@ fn json_fields_left_out(
         }
         (Value::Object(object), LogicalType::Struct { fields }) => {
             for (name, value) in object {
-                let path = format!("{path}.{name}");
+                let path = || format!("{path}.{name}");
                 match fields.iter().find(|f| f.name == *name) {
-                    Some(field) => {
-                        json_fields_left_out(value, &field.logical_type, &path, left_out);
+                    Some(field) if value.is_object() || value.is_array() => {
+                        json_fields_left_out(value, &field.logical_type, &path(), left_out);
                     }
+                    Some(_) => {}
                     None => {
-                        left_out.insert(path);
+                        left_out.insert(path());
                     }
                 }
             }
@@ -1119,37 +1198,37 @@ fn read_avro_chunks(
 // BER chunked loader
 // ---------------------------------------------------------------------------
 
-fn load_ber_data_chunked(
+fn read_ber_chunks(
     path: &Path,
     schema: &Schema,
     chunk_rows: usize,
     decoder: &BerDecoder,
-    on_chunk: &mut dyn FnMut(LoadedData) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
+    on_chunk: &mut dyn FnMut(RawChunk) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<String>> {
     let file = std::fs::File::open(path)
         .with_context(|| format!("opening BER file '{}'", path.display()))?;
     let mut reader = decoder.reader(file);
+    let from = decoder.schema();
+    let mut first_row = 0;
     while let Some(columns) = reader.next_chunk(chunk_rows)? {
-        let mut columns: HashMap<&str, LogicalColumn> = decoder
-            .schema()
-            .columns
-            .iter()
-            .map(|spec| spec.name.as_str())
-            .zip(columns)
-            .collect();
-        let mut data = Vec::with_capacity(schema.columns.len());
-        for spec in &schema.columns {
-            let column = columns
-                .remove(spec.name.as_str())
+        let rows = columns.first().map_or(0, LogicalColumn::row_count);
+        let names = from.columns.iter().map(|spec| spec.name.as_str());
+        let mut columns: HashMap<&str, LogicalColumn> = names.zip(columns).collect();
+        let columns = schema.columns.iter().map(|spec| {
+            let from = from.column(&spec.name);
+            let (from, column) = from
+                .zip(columns.remove(spec.name.as_str()))
                 .with_context(|| format!("the ASN.1 type has no component '{}'", spec.name))?;
-            // An optimized schema may store the column as a dictionary.
-            let column = reshape_to_schema_type(column, &spec.logical_type)?;
-            data.push((spec.name.clone(), spec.logical_type.clone(), column));
-        }
-        on_chunk(data)?;
+            Ok(Values::Typed(from.logical_type.clone(), column))
+        });
+        on_chunk(RawChunk {
+            first_row,
+            columns: columns.collect::<anyhow::Result<_>>()?,
+        })?;
+        first_row += rows;
     }
     print_ber_warnings(&reader);
-    Ok(())
+    Ok(fields_left_out(from, schema))
 }
 
 /// What a reader found to be missing or left out.
@@ -1172,6 +1251,14 @@ pub fn print_ber_warnings<R: std::io::Read>(reader: &BerReader<'_, R>) {
 /// This is the canonical JSON data loader for all recursive `LogicalType` variants.
 pub fn json_values_to_logical_column(
     values: &[serde_json::Value],
+    lt: &LogicalType,
+) -> anyhow::Result<LogicalColumn> {
+    json_refs_to_logical_column(&values.iter().collect::<Vec<_>>(), lt)
+}
+
+/// [`json_values_to_logical_column`] for values inside of others, which are not copied.
+fn json_refs_to_logical_column(
+    values: &[&serde_json::Value],
     lt: &LogicalType,
 ) -> anyhow::Result<LogicalColumn> {
     match lt {
@@ -1213,7 +1300,7 @@ pub fn json_values_to_logical_column(
                     ),
                     serde_json::Value::String(s) => Ok(s.clone()),
                     // Allow Number/Bool coercion to string for Utf8.
-                    serde_json::Value::Number(n) => Ok(n.to_string()),
+                    serde_json::Value::Number(n) => Ok(number_text(n)),
                     serde_json::Value::Bool(b) => Ok(b.to_string()),
                     other => bail!(
                         "row {i}: expected a string JSON value for Utf8, got {}",
@@ -1263,17 +1350,17 @@ pub fn json_values_to_logical_column(
         // ----------------------------------------------------------------
         LogicalType::Nullable { inner } => {
             let mut present = Vec::with_capacity(values.len());
-            let mut non_null: Vec<serde_json::Value> = Vec::new();
+            let mut non_null: Vec<&serde_json::Value> = Vec::new();
             for v in values {
                 if matches!(v, serde_json::Value::Null) {
                     present.push(false);
                 } else {
                     present.push(true);
-                    non_null.push(v.clone());
+                    non_null.push(v);
                 }
             }
             let value =
-                json_values_to_logical_column(&non_null, inner).context("inside Nullable inner")?;
+                json_refs_to_logical_column(&non_null, inner).context("inside Nullable inner")?;
             Ok(LogicalColumn::Nullable {
                 present,
                 value: Box::new(value),
@@ -1286,11 +1373,11 @@ pub fn json_values_to_logical_column(
         LogicalType::List { inner } => {
             let mut offsets: Vec<u32> = Vec::with_capacity(values.len() + 1);
             offsets.push(0);
-            let mut flat_items: Vec<serde_json::Value> = Vec::new();
+            let mut flat_items: Vec<&serde_json::Value> = Vec::new();
             for (i, v) in values.iter().enumerate() {
                 match v {
                     serde_json::Value::Array(arr) => {
-                        flat_items.extend(arr.iter().cloned());
+                        flat_items.extend(arr);
                         let len = flat_items.len();
                         offsets.push(
                             len.try_into()
@@ -1305,7 +1392,7 @@ pub fn json_values_to_logical_column(
                 }
             }
             let inner_col =
-                json_values_to_logical_column(&flat_items, inner).context("inside List inner")?;
+                json_refs_to_logical_column(&flat_items, inner).context("inside List inner")?;
             Ok(LogicalColumn::List {
                 offsets,
                 values: Box::new(inner_col),
@@ -1338,13 +1425,13 @@ pub fn json_values_to_logical_column(
             let mut offsets: Vec<u32> = Vec::with_capacity(values.len() + 1);
             offsets.push(0);
             let mut flat_keys: Vec<serde_json::Value> = Vec::new();
-            let mut flat_vals: Vec<serde_json::Value> = Vec::new();
+            let mut flat_vals: Vec<&serde_json::Value> = Vec::new();
             for (i, v) in values.iter().enumerate() {
                 match v {
                     serde_json::Value::Object(obj) => {
                         for (k, vv) in obj {
                             flat_keys.push(serde_json::Value::String(k.clone()));
-                            flat_vals.push(vv.clone());
+                            flat_vals.push(vv);
                         }
                         let len = flat_keys.len();
                         offsets.push(
@@ -1362,7 +1449,7 @@ pub fn json_values_to_logical_column(
             let keys_col =
                 json_values_to_logical_column(&flat_keys, key).context("inside Map key")?;
             let vals_col =
-                json_values_to_logical_column(&flat_vals, value).context("inside Map value")?;
+                json_refs_to_logical_column(&flat_vals, value).context("inside Map value")?;
             Ok(LogicalColumn::Map {
                 offsets,
                 keys: Box::new(keys_col),
@@ -1383,11 +1470,11 @@ pub fn json_values_to_logical_column(
             // For each field, collect one Value per row.
             let mut field_columns: Vec<(String, LogicalColumn)> = Vec::with_capacity(fields.len());
             for fspec in fields {
-                let field_vals: Vec<serde_json::Value> = values
+                let field_vals: Vec<&serde_json::Value> = values
                     .iter()
-                    .map(|v| v.get(&fspec.name).cloned().unwrap_or_default())
+                    .map(|v| v.get(&fspec.name).unwrap_or(&serde_json::Value::Null))
                     .collect();
-                let fc = json_values_to_logical_column(&field_vals, &fspec.logical_type)
+                let fc = json_refs_to_logical_column(&field_vals, &fspec.logical_type)
                     .with_context(|| format!("inside Struct field '{}'", fspec.name))?;
                 field_columns.push((fspec.name.clone(), fc));
             }
@@ -1406,7 +1493,7 @@ pub fn json_values_to_logical_column(
             let n_variants = variants.len();
             let mut tags: Vec<u8> = Vec::with_capacity(values.len());
             // Per-variant compacted value buffers.
-            let mut variant_bufs: Vec<Vec<serde_json::Value>> = vec![Vec::new(); n_variants];
+            let mut variant_bufs: Vec<Vec<&serde_json::Value>> = vec![Vec::new(); n_variants];
 
             for (row_i, v) in values.iter().enumerate() {
                 let tag = if matches!(v, serde_json::Value::Null) {
@@ -1431,12 +1518,12 @@ pub fn json_values_to_logical_column(
                 tags.push(tag.try_into().with_context(|| {
                     format!("row {row_i}: union variant index {tag} exceeds u8::MAX")
                 })?);
-                variant_bufs[tag].push(v.clone());
+                variant_bufs[tag].push(v);
             }
 
             let mut result_variants: Vec<(String, LogicalColumn)> = Vec::with_capacity(n_variants);
             for (vi, (vname, vlt)) in variants.iter().enumerate() {
-                let vc = json_values_to_logical_column(&variant_bufs[vi], vlt)
+                let vc = json_refs_to_logical_column(&variant_bufs[vi], vlt)
                     .with_context(|| format!("inside Union variant '{vname}'"))?;
                 result_variants.push((vname.clone(), vc));
             }
@@ -1449,7 +1536,7 @@ pub fn json_values_to_logical_column(
         LogicalType::Dictionary { inner } => {
             // The optimizer can promote a column to Dictionary. Load the plain
             // inner column from JSON, then dict-encode it to match the schema.
-            let inner_col = json_values_to_logical_column(values, inner)?;
+            let inner_col = json_refs_to_logical_column(values, inner)?;
             Ok(reshape_to_schema_type(inner_col, lt)?)
         }
         // Semantic types: delegate to string parser.
@@ -1460,7 +1547,8 @@ pub fn json_values_to_logical_column(
         | LogicalType::Duration { .. }
         | LogicalType::Decimal256 { .. }
         | LogicalType::Uuid => {
-            let texts = StringColumn::from_values(values.iter().map(json_value_to_string))?;
+            let texts = values.iter().map(|v| json_value_to_string(v));
+            let texts = StringColumn::from_values(texts)?;
             strings_to_logical_column(&texts, lt, &[])
         }
     }
@@ -1538,6 +1626,17 @@ fn pick_union_variant(
         })
 }
 
+/// The text of a JSON number. Integers that are too large for 64 bits are floats here, and
+/// get all of their digits. From 10^21 on, floats have an exponent, as in JavaScript.
+fn number_text(number: &serde_json::Number) -> String {
+    match number.as_f64() {
+        Some(float) if number.is_f64() && (2f64.powi(63)..1e21).contains(&float.abs()) => {
+            float.to_string()
+        }
+        _ => number.to_string(),
+    }
+}
+
 /// Convert a [`serde_json::Value`] to a plain string.
 fn json_value_to_string(v: &serde_json::Value) -> String {
     match v {
@@ -1550,52 +1649,14 @@ fn json_value_to_string(v: &serde_json::Value) -> String {
     }
 }
 
-/// Hex-decode a lowercase hex string to bytes.
-fn hex_decode(s: &str) -> anyhow::Result<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        bail!("hex string has odd length: {s:?}");
-    }
-    (0..s.len() / 2)
-        .map(|i| {
-            u8::from_str_radix(&s[2 * i..2 * i + 2], 16)
-                .with_context(|| format!("invalid hex byte at position {}", 2 * i))
-        })
-        .collect()
-}
-
-/// Parse a JSON string into top-level objects (array or NDJSON).
-fn parse_json_records(
-    input: &str,
-) -> anyhow::Result<Vec<serde_json::Map<String, serde_json::Value>>> {
-    let input = input.trim();
-    if input.starts_with('[') {
-        let arr: serde_json::Value = serde_json::from_str(input).context("parsing JSON array")?;
-        match arr {
-            serde_json::Value::Array(items) => items
-                .into_iter()
-                .map(|v| match v {
-                    serde_json::Value::Object(m) => Ok(m),
-                    _ => bail!("JSON array must contain objects"),
-                })
-                .collect(),
-            _ => bail!("top-level JSON must be an array of objects or NDJSON"),
-        }
-    } else {
-        let mut records = Vec::new();
-        for (i, line) in input.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let v: serde_json::Value = serde_json::from_str(line)
-                .with_context(|| format!("NDJSON parse error at line {}", i + 1))?;
-            match v {
-                serde_json::Value::Object(m) => records.push(m),
-                _ => bail!("NDJSON line {} is not an object", i + 1),
-            }
-        }
-        Ok(records)
-    }
+/// The bytes for hexadecimal digits, two for each byte. `None` if `s` has anything else.
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let digit = |c: u8| char::from(c).to_digit(16);
+    let (pairs, rest) = s.as_bytes().as_chunks();
+    let bytes = pairs
+        .iter()
+        .map(|&[high, low]| Some((digit(high)? << 4 | digit(low)?) as u8));
+    bytes.collect::<Option<_>>().filter(|_| rest.is_empty())
 }
 
 // ---------------------------------------------------------------------------
@@ -1608,7 +1669,7 @@ fn parse_json_records(
 /// Only flat types are supported:
 /// - `Primitive { data_type }`
 /// - `Utf8`
-/// - `Binary`
+/// - `Binary`, as hexadecimal digits
 /// - `Bool`
 /// - `Decimal128`, `Decimal256`, `Date`, `Datetime`, `Time`, `Duration`, `Uuid`
 /// - `Dictionary` and `Nullable` of these
@@ -1626,7 +1687,15 @@ pub fn strings_to_logical_column(
             Ok(LogicalColumn::Primitive(cd))
         }
         LogicalType::Utf8 => Ok(LogicalColumn::Utf8(values.clone())),
-        LogicalType::Binary => Ok(LogicalColumn::Binary(values.clone().into())),
+        LogicalType::Binary => {
+            let blobs = values.iter().enumerate().map(|(i, s)| {
+                hex_decode(s)
+                    .with_context(|| format!("row {i}: {s:?} is not in hexadecimal digits"))
+            });
+            Ok(LogicalColumn::binary(
+                blobs.collect::<anyhow::Result<Vec<_>>>()?,
+            )?)
+        }
         LogicalType::Nullable { inner } => match inner.as_ref() {
             // Nullable<Dictionary<T>>: the optimizer can promote the inner of a
             // nullable column. Load as Nullable<T> (T = the dict's inner), then
@@ -1663,56 +1732,31 @@ pub fn strings_to_logical_column(
         }
         // Semantic types: parse from string representation.
         LogicalType::Bool => parse_bools(values),
-        LogicalType::Decimal128 { scale, .. } => {
-            let v: Vec<i128> = values
+        LogicalType::Decimal128 { precision, scale } => {
+            let values = values
                 .iter()
                 .enumerate()
                 .map(|(i, s)| {
-                    parse_decimal128_str(s, *scale).ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "row {i}: cannot parse {s:?} as a decimal with scale {scale}"
-                        )
-                    })
+                    parse_decimal128_str(s, *precision, *scale)
+                        .with_context(|| format!("row {i}: cannot parse {s:?} as {lt:?}"))
                 })
                 .collect::<anyhow::Result<_>>()?;
-            Ok(LogicalColumn::Decimal128 { values: v })
+            Ok(LogicalColumn::Decimal128 { values })
         }
-        LogicalType::Date {
-            unit: protium::DateUnit::Days,
-        } => {
-            let v: Vec<i32> = values
-                .iter()
-                .enumerate()
-                .map(|(i, s)| {
-                    parse_date_days(s).ok_or_else(|| {
-                        anyhow::anyhow!("row {i}: cannot parse {:?} as Date (Days)", s)
-                    })
-                })
-                .collect::<anyhow::Result<_>>()?;
-            Ok(LogicalColumn::Date32 { values: v })
-        }
-        LogicalType::Date {
-            unit: protium::DateUnit::Millis,
-        } => {
-            let v: Vec<i64> = values
-                .iter()
-                .enumerate()
-                .map(|(i, s)| {
-                    parse_date_millis(s).ok_or_else(|| {
-                        anyhow::anyhow!("row {i}: cannot parse {:?} as Date (Millis)", s)
-                    })
-                })
-                .collect::<anyhow::Result<_>>()?;
-            Ok(LogicalColumn::Date64 { values: v })
+        LogicalType::Date { unit } => {
+            let days = values.iter().enumerate().map(|(i, s)| {
+                date_string_to_days(s.trim())
+                    .with_context(|| format!("row {i}: cannot parse {s:?} as a date"))
+            });
+            Ok(dates(days.collect::<anyhow::Result<_>>()?, *unit))
         }
         LogicalType::Datetime { unit, .. } => {
             let v: Vec<i64> = values
                 .iter()
                 .enumerate()
                 .map(|(i, s)| {
-                    s.parse::<i64>()
-                        .ok()
-                        .or_else(|| parse_datetime(s, *unit))
+                    parse_whole_number(s)
+                        .or_else(|| parse_datetime(s.trim(), *unit))
                         .ok_or_else(|| {
                             anyhow::anyhow!("row {i}: cannot parse {s:?} as Datetime ({unit:?})")
                         })
@@ -1722,13 +1766,14 @@ pub fn strings_to_logical_column(
         }
         LogicalType::Time { unit } | LogicalType::Duration { unit } => {
             let is_time = matches!(lt, LogicalType::Time { .. });
+            let day = ticks_per_day(*unit);
             let values = values
                 .iter()
                 .enumerate()
                 .map(|(i, s)| {
-                    s.parse::<i64>()
-                        .ok()
-                        .or_else(|| parse_time(s, *unit).filter(|v| !is_time || *v >= 0))
+                    parse_whole_number(s)
+                        .or_else(|| parse_time(s.trim(), *unit))
+                        .filter(|value| !is_time || (0..day).contains(value))
                         .with_context(|| format!("row {i}: cannot parse {s:?} as {lt:?}"))
                 })
                 .collect::<anyhow::Result<_>>()?;
@@ -1738,14 +1783,13 @@ pub fn strings_to_logical_column(
                 LogicalColumn::Duration { values }
             })
         }
-        LogicalType::Decimal256 { scale, .. } => {
+        LogicalType::Decimal256 { precision, scale } => {
             let values = values
                 .iter()
                 .enumerate()
                 .map(|(i, s)| {
-                    parse_decimal256_str(s, *scale).with_context(|| {
-                        format!("row {i}: cannot parse {s:?} as a decimal with scale {scale}")
-                    })
+                    parse_decimal256_str(s, *precision, *scale)
+                        .with_context(|| format!("row {i}: cannot parse {s:?} as {lt:?}"))
                 })
                 .collect::<anyhow::Result<_>>()?;
             Ok(LogicalColumn::Decimal256 { values })
@@ -1802,6 +1846,12 @@ fn split_nullable(
     Ok((present, non_null))
 }
 
+/// Whether `text` is only digits, after an optional sign.
+fn is_integer(text: &str) -> bool {
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Whether an integer is written the way that numbers are printed, without leading
 /// zeros or a plus sign.
 fn is_canonical(integer: &str) -> bool {
@@ -1809,14 +1859,19 @@ fn is_canonical(integer: &str) -> bool {
 }
 
 /// Whether a float is the number that `text` says. Text with fewer digits than the type
-/// has is, such as `0.1`; integers must be exact. `printed` gives the digits of types
-/// with fewer than an `f64`.
+/// has is, such as `0.1`; integers must be exact, and other numbers in the range of the
+/// type. `printed` gives the digits of types with fewer than an `f64`.
 fn is_exact(text: &str, value: f64, printed: Option<&dyn Fn() -> String>) -> bool {
-    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
-    if digits.bytes().all(|b| b.is_ascii_digit()) {
-        // Below 2^63, where the cast does not saturate.
-        let same = |n: i64| value.abs() < i64::MAX as f64 && value as i64 == n;
-        return is_canonical(text) && text.parse().is_ok_and(same);
+    if is_integer(text) {
+        let same = match text.parse::<i64>() {
+            // Below 2^63, where the cast does not saturate.
+            Ok(n) => value.abs() < i64::MAX as f64 && value as i64 == n,
+            Err(_) => value.to_string() == text,
+        };
+        return is_canonical(text) && same;
+    }
+    if !protium::schema::csv::is_in_range(text, value) {
+        return false;
     }
     let Some(printed) = printed else {
         return true;
@@ -1939,15 +1994,20 @@ fn column_data_bytes(cd: &ColumnData) -> usize {
 /// Parse a decimal number (`"12.345"`, `"-0.01"`, `"42"`, `"1e-7"`) as the
 /// integer that a decimal with `scale` fractional digits stores for it.
 ///
-/// `None` if the text is not a number, does not fit, or has more fractional
-/// digits than `scale` that are not zero.
-fn parse_decimal128_str(s: &str, scale: u8) -> Option<i128> {
-    parse_decimal256_str(s, scale).and_then(|v| i128::try_from(v).ok())
+/// `None` if the text is not a number, has more digits than `precision`, or has more
+/// fractional digits than `scale` that are not zero. Integers must be written the way
+/// numbers are printed, like those in [`parse_primitive_vec`], but `-0` is 0.
+fn parse_decimal128_str(s: &str, precision: u8, scale: u8) -> Option<i128> {
+    parse_decimal256_str(s, precision, scale).and_then(|v| i128::try_from(v).ok())
 }
 
 /// Like [`parse_decimal128_str`], for 256 bits.
-fn parse_decimal256_str(s: &str, scale: u8) -> Option<I256> {
+fn parse_decimal256_str(s: &str, precision: u8, scale: u8) -> Option<I256> {
     let s = s.trim();
+    let unsigned = s.strip_prefix('-').unwrap_or(s);
+    if is_integer(unsigned) && !is_canonical(unsigned) {
+        return None;
+    }
     let (mantissa, exponent) = match s.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
         None => (s, 0),
@@ -1975,36 +2035,48 @@ fn parse_decimal256_str(s: &str, scale: u8) -> Option<I256> {
             return None;
         }
     }
+    if digits.trim_start_matches(['-', '+', '0']).len() > usize::from(precision) {
+        return None;
+    }
     digits.parse().ok()
+}
+
+/// A whole number that is written the way numbers are printed, where `-0` is 0. `0830` is
+/// not one, for example: it is a time of day, and not 830 seconds.
+fn parse_whole_number(s: &str) -> Option<i64> {
+    let unsigned = s.strip_prefix('-').unwrap_or(s);
+    s.parse().ok().filter(|_| is_canonical(unsigned))
+}
+
+/// A number of at most `len` digits, without a sign.
+fn parse_digits(s: &str, len: usize) -> Option<i64> {
+    let digits = s.len() <= len && s.bytes().all(|b| b.is_ascii_digit());
+    s.parse().ok().filter(|_| digits)
 }
 
 /// Parse a time of day or a duration (`HH:MM:SS`, optionally with a fraction and,
 /// for durations, a minus sign and more hours) as a count of `unit`s.
 ///
 /// `None` if the text has another form, does not fit, or has fractional digits
-/// that `unit` cannot hold.
+/// that `unit` cannot hold. A leap second, `23:59:60`, does not fit either.
 fn parse_time(s: &str, unit: TimeUnit) -> Option<i64> {
-    let s = s.trim();
     let (sign, s) = match s.strip_prefix('-') {
         Some(rest) => (-1, rest),
         None => (1, s),
     };
-    let mut parts = s.split(':');
-    let mut number = |max: u64| {
-        let part = parts.next()?;
-        let digits = !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-        part.parse::<u64>().ok().filter(|&n| digits && n <= max)
-    };
-    let (hh, mm) = (number(u64::MAX)?, number(59)?);
-    let seconds = parts.next()?;
-    let (whole, _) = seconds.split_once('.').unwrap_or((seconds, ""));
-    if parts.next().is_some() || whole.len() != 2 || whole.parse::<u64>().ok()? > 60 {
+    let (clock, fraction) = s.split_once('.').unwrap_or((s, ""));
+    let mut parts = clock.split(':');
+    let hours = parse_digits(parts.next()?, usize::MAX)?;
+    let mut below_60 = || parse_digits(parts.next()?, 2).filter(|&n| n < 60);
+    let (minutes, seconds) = (below_60()?, below_60()?);
+    if parts.next().is_some() {
         return None;
     }
-    let digits = unit_digits(unit);
-    let seconds = parse_decimal128_str(seconds, digits)?;
-    let minutes = i128::from(hh) * 60 + i128::from(mm);
-    let ticks = minutes * 60 * 10i128.pow(u32::from(digits)) + seconds;
+    let digits = usize::from(unit_digits(unit));
+    let fraction = fraction.trim_end_matches('0');
+    let fraction = parse_digits(&format!("0{fraction:0<digits$}"), 1 + digits)?;
+    let seconds = i128::from(hours) * 3600 + i128::from(minutes * 60 + seconds);
+    let ticks = seconds * i128::from(ticks_per_second(unit)) + i128::from(fraction);
     i64::try_from(sign * ticks).ok()
 }
 
@@ -2018,22 +2090,40 @@ fn unit_digits(unit: TimeUnit) -> u8 {
     }
 }
 
-/// Parse a date string (ISO 8601 `YYYY-MM-DD`) as days since Unix epoch (i32).
-/// Also accepts plain integer strings.
-fn parse_date_days(s: &str) -> Option<i32> {
-    s.trim()
-        .parse::<i32>()
-        .ok()
-        .or_else(|| date_string_to_days(s.trim()).map(|d| d as i32))
+fn ticks_per_second(unit: TimeUnit) -> i64 {
+    10_i64.pow(u32::from(unit_digits(unit)))
 }
 
-/// Parse a date string (ISO 8601 `YYYY-MM-DD`) as milliseconds since Unix epoch.
-/// Also accepts plain integer strings.
-fn parse_date_millis(s: &str) -> Option<i64> {
-    s.trim()
-        .parse::<i64>()
-        .ok()
-        .or_else(|| date_string_to_days(s.trim()).map(|d| d * 86_400_000))
+fn ticks_per_day(unit: TimeUnit) -> i64 {
+    86_400 * ticks_per_second(unit)
+}
+
+const MILLIS_PER_DAY: i64 = 86_400_000;
+
+/// Days since 1970-01-01 as a column of dates.
+fn dates(days: Vec<i64>, unit: DateUnit) -> LogicalColumn {
+    let days = days.into_iter();
+    match unit {
+        DateUnit::Days => LogicalColumn::Date32 {
+            values: days.map(|day| day as i32).collect(),
+        },
+        DateUnit::Millis => LogicalColumn::Date64 {
+            values: days.map(|day| day * MILLIS_PER_DAY).collect(),
+        },
+    }
+}
+
+/// The days since 1970-01-01 for a number of `unit`s. `None` outside of the years 0 to
+/// 9999, because such numbers mean something else: `20240501` is a date, but not a number
+/// of days.
+fn days_since_1970(number: &str, unit: DateUnit) -> Option<i64> {
+    let number: i64 = number.parse().ok()?;
+    let days = match unit {
+        DateUnit::Days => number,
+        DateUnit::Millis if number % MILLIS_PER_DAY != 0 => return None,
+        DateUnit::Millis => number / MILLIS_PER_DAY,
+    };
+    (-719_528..=2_932_896).contains(&days).then_some(days)
 }
 
 /// Parse a UTC datetime (ISO 8601 `YYYY-MM-DDTHH:MM:SS`, optionally with a
@@ -2042,32 +2132,37 @@ fn parse_date_millis(s: &str) -> Option<i64> {
 /// `None` if the text has another form, does not fit, or has fractional digits
 /// that `unit` cannot hold.
 fn parse_datetime(s: &str, unit: TimeUnit) -> Option<i64> {
-    let digits = unit_digits(unit);
-    let (date, time) = s.trim().split_once('T')?;
-    let time = time.strip_suffix('Z').unwrap_or(time);
-    let (time, fraction) = time.split_once('.').unwrap_or((time, "0"));
-    let mut parts = time.split(':').map(|p| p.parse::<i64>().ok());
-    let (hh, mm, ss) = (parts.next()??, parts.next()??, parts.next()??);
-    let in_range = (0..24).contains(&hh) && (0..60).contains(&mm) && (0..=60).contains(&ss);
-    if parts.next().is_some() || !in_range {
+    let (date, time) = s.split_once('T')?;
+    let day = ticks_per_day(unit);
+    let time = parse_time(time.strip_suffix('Z').unwrap_or(time), unit)?;
+    if !(0..day).contains(&time) {
         return None;
     }
-    let seconds = i128::from(date_string_to_days(date)? * 86_400 + hh * 3600 + mm * 60 + ss);
-    let fraction = parse_decimal128_str(&format!("0.{fraction}"), digits)?;
-    // In i128, because the seconds of the earliest nanosecond time do not fit.
-    i64::try_from(seconds * 10i128.pow(u32::from(digits)) + fraction).ok()
+    // In i128, because the start of the earliest day in nanoseconds does not fit.
+    let ticks = i128::from(date_string_to_days(date)?) * i128::from(day) + i128::from(time);
+    i64::try_from(ticks).ok()
 }
 
 /// Convert an ISO 8601 `YYYY-MM-DD` date string to days since Unix epoch.
 /// Uses the proleptic Gregorian calendar (inverse of `days_to_date_string`).
+///
+/// `None` for days that do not exist, and for years with fewer than four characters:
+/// `24-05-01` is not in the year 24.
 fn date_string_to_days(s: &str) -> Option<i64> {
     // From the right, because a year before 0 starts with a minus sign.
-    let mut parts = s.rsplitn(3, '-').map(|p| p.parse::<i64>().ok());
-    let (day, month, year) = (parts.next()??, parts.next()??, parts.next()??);
-    if !(1..=31).contains(&day)
-        || !(1..=12).contains(&month)
-        || !(-1_000_000..=1_000_000).contains(&year)
-    {
+    let mut parts = s.rsplitn(3, '-');
+    let day = parse_digits(parts.next()?, 2)?;
+    let month = parse_digits(parts.next()?, 2)?;
+    let year: i64 = parts.next().filter(|y| y.len() >= 4)?.parse().ok()?;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    if !(1..=days).contains(&day) || !(-1_000_000..=1_000_000).contains(&year) {
         return None;
     }
     // Days since 0000-03-01, with the leap day at the end of each year.
@@ -2086,6 +2181,26 @@ mod text_tests {
     use super::*;
 
     #[test]
+    fn json_columns_keep_the_rows_of_their_values() {
+        let mut column = JsonColumn::default();
+        let rows = [None, Some(1), None, None, Some(4), Some(5), None];
+        for (row, value) in rows.iter().enumerate() {
+            column.set(row, (*value).into());
+        }
+        // The last row has no value and is not known yet.
+        assert_eq!(column.present.len(), 6);
+        column.present.resize(rows.len(), false);
+        for start in 0..=rows.len() {
+            for end in start..=rows.len() {
+                let part = column.slice(start..end).unwrap();
+                let got: Vec<_> = part.rows().iter().map(|value| value.as_i64()).collect();
+                assert_eq!(got, rows[start..end], "{start}..{end}");
+            }
+        }
+        assert!(column.slice(3..8).is_none());
+    }
+
+    #[test]
     fn decimals_are_read_at_their_scale() {
         for (text, scale, want) in [
             ("12.34", 2, Some(1234)),
@@ -2102,7 +2217,117 @@ mod text_tests {
             ("abc", 2, None),
             ("1e99", 2, None),
         ] {
-            assert_eq!(parse_decimal128_str(text, scale), want, "{text:?}");
+            assert_eq!(parse_decimal128_str(text, 38, scale), want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn decimals_have_at_most_their_precision() {
+        for (text, precision, scale, want) in [
+            ("999.99", 5, 2, Some(99_999)),
+            ("-999.99", 5, 2, Some(-99_999)),
+            ("000999.99000", 5, 2, Some(99_999)),
+            ("0.01", 1, 2, Some(1)),
+            ("99999e-2", 5, 2, Some(99_999)),
+            ("0", 1, 2, Some(0)),
+            ("1000", 5, 2, None),
+            ("-1000.00", 5, 2, None),
+            ("1e3", 5, 2, None),
+            ("100000e-2", 5, 2, None),
+        ] {
+            let text = (text, precision, scale);
+            assert_eq!(
+                parse_decimal128_str(text.0, precision, scale),
+                want,
+                "{text:?}"
+            );
+        }
+        let nines = "9".repeat(76);
+        assert!(parse_decimal256_str(&nines, 76, 0).is_some());
+        assert_eq!(parse_decimal256_str(&nines, 75, 0), None);
+        assert_eq!(parse_decimal256_str(&nines, 76, 1), None);
+    }
+
+    /// As in columns of integers, where `007` is not 7.
+    #[test]
+    fn decimals_are_written_like_numbers() {
+        for (text, want) in [
+            ("0", Some(0)),
+            // The same number, as floats are printed.
+            ("-0", Some(0)),
+            ("-0.00", Some(0)),
+            ("-7", Some(-700)),
+            ("7.5", Some(750)),
+            (".5", Some(50)),
+            ("5.", Some(500)),
+            ("007", None),
+            ("-07", None),
+            ("00", None),
+            ("-00", None),
+            ("+7", None),
+            (" 7", Some(700)),
+            ("7.5 ", Some(750)),
+            ("7 .5", None),
+            ("1e 2", None),
+        ] {
+            assert_eq!(parse_decimal128_str(text, 5, 2), want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn dates_must_exist() {
+        for (text, want) in [
+            ("1970-01-01", Some(0)),
+            ("1969-12-31", Some(-1)),
+            ("2024-02-29", Some(19_782)),
+            ("2000-02-29", Some(11_016)),
+            ("2024-12-31", Some(20_088)),
+            ("2024-5-1", Some(19_844)),
+            ("0000-01-01", Some(-719_528)),
+            // As the exports write them.
+            ("-001-12-31", Some(-719_529)),
+            ("10000-01-01", Some(2_932_897)),
+            ("2023-02-29", None),
+            ("1900-02-29", None),
+            ("2024-02-30", None),
+            ("2024-04-31", None),
+            ("2024-01-32", None),
+            ("2024-01-00", None),
+            ("2024-13-01", None),
+            ("2024-00-01", None),
+            // The year is missing, or its century.
+            ("05-01", None),
+            ("24-05-01", None),
+            ("5-1-24", None),
+            ("2024-+5-01", None),
+            ("2024-005-01", None),
+            ("2024--5-01", None),
+            ("20240501", None),
+            ("", None),
+        ] {
+            assert_eq!(date_string_to_days(text), want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn times_and_durations_are_read_in_their_unit() {
+        for (text, unit, want) in [
+            ("23:59:59", TimeUnit::Seconds, Some(86_399)),
+            ("1:2:3", TimeUnit::Seconds, Some(3_723)),
+            ("1:02:03.5", TimeUnit::Millis, Some(3_723_500)),
+            ("-100:00:00", TimeUnit::Seconds, Some(-360_000)),
+            ("-2562047788015:12:55.808", TimeUnit::Millis, Some(i64::MIN)),
+            ("00:00:00.5", TimeUnit::Seconds, None),
+            // No number is a leap second.
+            ("23:59:60", TimeUnit::Seconds, None),
+            ("23:60:00", TimeUnit::Seconds, None),
+            ("12:30:005", TimeUnit::Seconds, None),
+            ("12:30:05.5e1", TimeUnit::Seconds, None),
+            ("12:30:+5", TimeUnit::Seconds, None),
+            ("12:30", TimeUnit::Seconds, None),
+            ("1:12:30:05", TimeUnit::Seconds, None),
+        ] {
+            assert_eq!(parse_time(text, unit), want, "{text:?}");
         }
     }
 
@@ -2131,7 +2356,14 @@ mod text_tests {
             ("2024-05-01T00:00:00+02:00", TimeUnit::Millis, None),
             ("2024-05-01T25:00:00Z", TimeUnit::Millis, None),
             ("9999-01-01T00:00:00Z", TimeUnit::Nanos, None),
+            ("2024-05-01T1:2:3Z", TimeUnit::Seconds, Some(day + 3_723)),
             ("2024-13-01T00:00:00Z", TimeUnit::Millis, None),
+            ("2024-02-30T00:00:00Z", TimeUnit::Millis, None),
+            ("2024-05-01T24:00:00Z", TimeUnit::Millis, None),
+            ("2024-05-01T-1:00:00Z", TimeUnit::Millis, None),
+            ("2024-05-01T 1:00:00Z", TimeUnit::Millis, None),
+            ("2016-12-31T23:59:60Z", TimeUnit::Millis, None),
+            ("2024-05-01T00:00:00.5e1Z", TimeUnit::Millis, None),
             ("日期日期日期日期T00:00:00Z", TimeUnit::Millis, None),
         ] {
             assert_eq!(parse_datetime(text, unit), want, "{text:?}");

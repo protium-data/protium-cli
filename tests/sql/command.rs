@@ -6,6 +6,7 @@
 #![cfg(feature = "cli")]
 
 use std::fs;
+use std::io::Cursor;
 use std::path::PathBuf;
 
 use assert_cmd::Command;
@@ -14,7 +15,7 @@ use tempfile::{NamedTempFile, TempDir};
 
 use protium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, LogicalColumn, LogicalType,
-    ProtiumWriter, Schema,
+    ProtiumReader, ProtiumWriter, Schema,
 };
 
 // ---------------------------------------------------------------------------
@@ -393,4 +394,199 @@ fn sql_shows_the_columns_of_empty_results() {
             .success()
             .stdout(predicate::str::contains("| number |"));
     }
+}
+
+/// The same with one row and with many, which do not fit into the pipe.
+#[test]
+fn sql_ends_quietly_when_nobody_reads_its_output() {
+    let tmp = write_id_file(20_000);
+    let dir = TempDir::new().unwrap();
+    let protium = copy_to_named(&tmp, &dir, "nums.protium");
+    for query in ["SELECT count(*) FROM nums", "SELECT * FROM nums"] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_protium"))
+            .args(["sql", query, protium.to_str().unwrap()])
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{query}");
+        assert_eq!(out.status.code(), Some(0), "{query}");
+    }
+}
+
+/// The number that `query` gives, with files in `dir` as tables.
+fn number_from(dir: &TempDir, query: &str, files: &[&str]) -> String {
+    let mut command = protium_cmd();
+    let out = command.current_dir(dir).args(["sql", query]).args(files);
+    let out = out.assert().success();
+    let out = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    let row = out.lines().nth(3).unwrap();
+    row.trim_matches(['|', ' ']).to_owned()
+}
+
+/// What `query` prints as an error, with files in `dir` as tables.
+fn error_from(dir: &TempDir, query: &str, files: &[&str]) -> String {
+    let mut command = protium_cmd();
+    let out = command.current_dir(dir).args(["sql", query]).args(files);
+    let out = out.assert().code(1).stdout("");
+    String::from_utf8(out.get_output().stderr.clone()).unwrap()
+}
+
+/// Also if SQL would need quotes for it, or take it for a table in a schema.
+#[test]
+fn sql_table_name_is_the_name_of_the_file() {
+    let file = write_id_file(7);
+    let dir = TempDir::new().unwrap();
+    for name in ["Events", "cdr.sGWRecord", "a.b.c.d", "day-1", "x"] {
+        copy_to_named(&file, &dir, &format!("{name}.protium"));
+    }
+    for (table, argument) in [
+        ("Events", "Events.protium"),
+        ("\"Events\"", "Events.protium"),
+        ("\"cdr.sGWRecord\"", "cdr.sGWRecord.protium"),
+        ("\"a.b.c.d\"", "a.b.c.d.protium"),
+        ("\"day-1\"", "day-1.protium"),
+        ("Cells", "Cells=x.protium"),
+        ("\"4G.cells\"", "4G.cells=x.protium"),
+        // As in a query.
+        ("\"4G.cells\"", "\"4G.cells\"=x.protium"),
+        ("\"4G \"\"cells\"\"\"", "\"4G \"\"cells\"\"\"=x.protium"),
+    ] {
+        let query = format!("SELECT count(*) FROM {table}");
+        assert_eq!(number_from(&dir, &query, &[argument]), "7", "{argument}");
+    }
+}
+
+#[test]
+fn sql_tells_table_names_in_capital_letters_apart() {
+    let dir = TempDir::new().unwrap();
+    copy_to_named(&write_id_file(7), &dir, "seven.protium");
+    copy_to_named(&write_id_file(9), &dir, "nine.protium");
+    let files = ["Cells=seven.protium", "cells=nine.protium"];
+    for (table, rows) in [("Cells", "7"), ("cells", "9")] {
+        let query = format!("SELECT count(*) FROM {table}");
+        assert_eq!(number_from(&dir, &query, &files), rows, "{table}");
+    }
+}
+
+#[test]
+fn sql_names_both_files_with_the_same_table_name() {
+    let file = write_id_file(3);
+    let dir = TempDir::new().unwrap();
+    for day in ["monday", "tuesday"] {
+        fs::create_dir(dir.path().join(day)).unwrap();
+        copy_to_named(&file, &dir, &format!("{day}/cells.protium"));
+    }
+    let files = ["monday/cells.protium", "tuesday/cells.protium"];
+    let error = error_from(&dir, "SELECT count(*) FROM cells", &files);
+    for part in ["'cells'", files[0], files[1], "name=path"] {
+        assert!(error.contains(part), "{part} is missing in {error}");
+    }
+}
+
+/// As in the directories of a table that is split by date.
+#[test]
+fn sql_opens_paths_with_an_equals_sign() {
+    let dir = TempDir::new().unwrap();
+    let day = dir.path().join("date=2026-01-01");
+    fs::create_dir(&day).unwrap();
+    copy_to_named(&write_id_file(6), &dir, "date=2026-01-01/part.protium");
+    let absolute = day.join("part.protium");
+    for (table, argument) in [
+        ("part", "date=2026-01-01/part.protium"),
+        ("part", absolute.to_str().unwrap()),
+        ("x", "x=date=2026-01-01/part.protium"),
+    ] {
+        let query = format!("SELECT count(*) FROM {table}");
+        assert_eq!(number_from(&dir, &query, &[argument]), "6", "{argument}");
+    }
+    let error = error_from(&dir, "SELECT 1", &["date=2026-01-01/no.protium"]);
+    // How the argument was taken, and why it does not work.
+    for part in ["'2026-01-01/no.protium'", "'date'", "No such file"] {
+        assert!(error.contains(part), "{part} is missing in {error}");
+    }
+}
+
+/// The errors of DataFusion repeat the text of their causes.
+#[test]
+fn sql_prints_the_message_of_an_error_once() {
+    let dir = TempDir::new().unwrap();
+    copy_to_named(&write_labeled_file(3), &dir, "t.protium");
+    fs::write(dir.path().join("text.csv"), "id,label\n1,a\n").unwrap();
+    for (query, file, message) in [
+        (
+            "SELECT ID FROM t",
+            "t.protium",
+            "No field named \"ID\". Valid fields are",
+        ),
+        ("SELECT id FROM cells", "t.protium", "cells' not found"),
+        (
+            "SELECT abc(id) FROM t",
+            "t.protium",
+            "Invalid function 'abc'",
+        ),
+        (
+            "SELEC id FROM t",
+            "t.protium",
+            "found: SELEC at Line: 1, Column: 1",
+        ),
+        (
+            "SELECT CAST(label AS INT) FROM t",
+            "t.protium",
+            "Cannot cast string 'item_",
+        ),
+        ("SELECT 1/(id - id) FROM t", "t.protium", "Divide by zero"),
+        ("SELECT 1", "missing.protium", "No such file or directory"),
+        ("SELECT 1", "text.csv", "not a Protium file"),
+    ] {
+        let error = error_from(&dir, query, &[file]);
+        assert_eq!(error.matches(message).count(), 1, "{message} in {error}");
+        assert!(!error.contains("ProtiumTableProvider"), "{error}");
+        assert!(!error.contains("ParserError"), "{error}");
+    }
+}
+
+/// A query can read several files.
+#[test]
+fn sql_names_the_damaged_file() {
+    let dir = TempDir::new().unwrap();
+    let good = copy_to_named(&write_id_file(5), &dir, "good.protium");
+    let mut file = fs::read(&good).unwrap();
+    let reader = ProtiumReader::new(Cursor::new(&file), &CoderRegistry::default()).unwrap();
+    let (body, ..) = reader.region_sizes();
+    file[body as usize] ^= 1;
+    fs::write(dir.path().join("bad.protium"), &file).unwrap();
+    let query = "SELECT id FROM good UNION ALL SELECT id FROM bad";
+    let error = error_from(&dir, query, &["good.protium", "bad.protium"]);
+    assert!(error.contains("'bad.protium'"), "{error}");
+    assert!(error.contains("CRC32C mismatch"), "{error}");
+    assert!(!error.contains("good.protium"), "{error}");
+}
+
+/// `sql` has no option for a catalog, so the message says what to do instead.
+#[test]
+fn sql_explains_files_with_their_schema_in_a_catalog() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("t.csv"), "id,label\n1,a\n2,b\n").unwrap();
+    let protium = |args: &str| {
+        let mut command = protium_cmd();
+        command.current_dir(&dir).args(args.split(' ')).assert()
+    };
+    protium("convert t.csv -o t.protium --catalog catalog").success();
+    let error = error_from(&dir, "SELECT count(*) FROM t", &["t.protium"]);
+    for part in [
+        "'t.protium'",
+        "has its schema in a catalog",
+        "protium slice",
+        "--catalog",
+        "--columns",
+    ] {
+        assert!(error.contains(part), "{part} is missing in {error}");
+    }
+    assert!(!error.contains("resolver"), "{error}");
+
+    protium("slice t.protium -o copy.protium --catalog catalog --columns id,label").success();
+    let rows = number_from(&dir, "SELECT count(*) FROM copy", &["copy.protium"]);
+    assert_eq!(rows, "2");
 }

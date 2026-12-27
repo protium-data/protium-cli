@@ -86,14 +86,15 @@ stripes, convert it to Parquet and back. The extensions say which formats the fi
 - An older file with the name of the output is replaced, but only when the conversion worked.
 - `convert` reads one input. To put CSV files with the same columns into one:
   `awk 'FNR > 1 || NR == 1' day*.csv > all.csv`.
-- `/dev/stdout` works as the output, with `--to`. From a pipe, read CSV with `--schema`, or BER:
-  `… | protium convert /dev/stdin --from csv --schema day.schema.json -o day.protium`. Other inputs
-  must be files, because they are read more than once.
+- `/dev/stdout` works as the output, with `--to`. From a pipe, read CSV or JSON with `--schema`, or
+  BER: `… | protium convert /dev/stdin --from csv --schema day.schema.json -o day.protium`. Other
+  inputs must be files, because they are read more than once.
 
 ### CSV
 
-The first line must have the names of the columns, and the text must be UTF-8. All rows are read
-to find the types:
+The first line must have the names of the columns, and the text must be UTF-8. A row with more
+fields than the first line is an error. Fields that are missing at the end of a row are empty, and
+blank lines are not rows. All rows are read to find the types:
 
 | Values of the column | Type |
 |---|---|
@@ -103,10 +104,11 @@ to find the types:
 | anything else, also dates, times and `true` | `Utf8`, which is text |
 | one of these, and empty fields, `NULL`, `null` or `NA` | `Nullable<…>` |
 
-- Whole numbers that would change stay text, for example `007`, `+49` and numbers from 2^63 on.
+- Numbers that would change stay text, for example `007`, `+49`, whole numbers from 2^63 on, and
+  `1e400`.
 - Fractions with up to 15 digits are exact, and come back in the shortest form: `1.10` as `1.1`.
-  More digits are rounded, without a warning. A decimal [in a schema](#dates-and-decimals-from-csv)
-  keeps all of them.
+  More digits are rounded, without a warning. A decimal
+  [in a schema](#dates-and-decimals-from-csv-and-json) keeps all of them.
 - Dates and times stay text, exactly as they were. Most of them still need little space: if all
   texts of a column have a date and a time in the same form, with the year first and with seconds,
   such as `2026-01-31 17:50:52`, they are stored as numbers. Others, such as `31.01.2026 17:50:52`,
@@ -142,11 +144,32 @@ The field must have exactly this text: `-999` does not stand for `-999.0`. The e
 means null. `infer-schema` and `optimize-schema` have the option too, and write the texts into the
 schema, so `convert --schema` does not need it.
 
+### JSON
+
+A JSON file has one object per line, or one array with all objects. All of them are read to find the
+columns and their types. A field that some objects do not have is null there.
+
+| Values of the field | Type |
+|---|---|
+| whole numbers | `I64`. With some above 9223372036854775807 `U64`, or text if others are negative |
+| fractions, or both | `F64` |
+| `true` and `false` | `Bool` |
+| UUIDs in lower case, with hyphens | `Uuid` |
+| other texts, also dates and times | `Utf8`, which is text |
+| objects | `Struct`, with a type for every field. A `Map` if all of them are `{}` |
+| arrays | `List` |
+| several of these | `Union` |
+| one of these, and `null` or nothing | `Nullable<…>` |
+
+- Fractions with up to 15 digits are exact. More digits are rounded, without a warning. A decimal
+  [in a schema](#dates-and-decimals-from-csv-and-json) keeps all of them. Whole numbers that are too
+  large for 64 bits are text.
+- An object that has the same name twice is an error.
+
 ### Nested data
 
-JSON, Parquet and Avro can have columns with several values in a row. In JSON, an object becomes a
-`Struct`, an array a `List`, and a field with values of several kinds a `Union`. CSV has no such
-types. There, a struct becomes a column per field, and everything else JSON text:
+JSON, Parquet and Avro can have columns with several values in a row, up to 64 levels deep. CSV has
+no such types. There, a struct becomes a column per field, and everything else JSON text:
 
 ```console
 $ cat cells.json
@@ -171,22 +194,25 @@ Whole numbers, fractions, texts, `true` and `false` are the same everywhere. The
 | Type | CSV | JSON | Parquet | Avro |
 |---|---|---|---|---|
 | null | empty | `null` | null | null |
-| `Date` | `2026-01-31` | the same, as text | date | `date`; for milliseconds `long` |
-| `Datetime` | `2026-01-31T12:00:00.250Z` | the same, as text | timestamp; seconds become milliseconds | `timestamp-millis`, `timestamp-micros`; for other units `long` |
+| `Date` | `2026-01-31` | the same, as text | date | `date` |
+| `Datetime` | `2026-01-31T12:00:00.250`, with a `Z` at the end if it has a time zone | the same, as text | timestamp; seconds become milliseconds | `timestamp-*` with a time zone, `local-timestamp-*` without one; seconds become milliseconds |
 | `Time` | `12:30:00` | the same, as text | time | `time-millis`, `time-micros`; for nanoseconds `long` |
 | `Duration` | `36:00:00` | the same, as text | int64 without a unit | `long` without a unit |
 | `Decimal` | `1.10` | the same, as text | decimal | `decimal` |
 | `Uuid` | text | text | UUID | `uuid` |
 | `Binary` | hexadecimal digits | hexadecimal digits | bytes | `bytes` |
-| NaN, infinity | `NaN`, `inf` | `null` | the same | the same |
+| NaN, infinity | `NaN`, `inf`; in JSON text `null` | `null`, with a warning | the same | the same |
 | `Struct` | a column per field | object | group | `record` |
 | `List`, `Map` | JSON text | array, object | list, map | `array`, `map` (keys must be text) |
 | `Union` | JSON text such as `{"int":1}` | object such as `{"int":1}` | a struct with a field per kind, one of them set | union |
 
 - In CSV, null and the empty text look the same.
+- `Binary` comes back from CSV and JSON with a [schema](#schemas). Without one, the digits are text.
 - Read back from JSON or Parquet, a `Union` is a struct with a field per kind. From JSON, a `Map` is
-  a struct too, unless a [schema](#schemas) says that it is a map.
-- Avro allows only letters, digits and `_` in names. Export other names to Parquet or JSON.
+  a struct too, unless a [schema](#schemas) says that it is a map, or all of its rows are empty.
+- Avro has no names with other characters than letters, digits and `_`, or with a digit at the
+  start. It also has no whole numbers above 9223372036854775807, no `Map` with the same key twice,
+  and no `Union` with the same type twice. These are an error; use Parquet for such data.
 - An export holds the whole table in memory. Parquet files are written without compression.
 
 ### Smaller files
@@ -224,9 +250,7 @@ memory on the same server, and the file has 101.6 instead of 97.2 MB. With fewer
 faster: two 5G tables got 14 and 22 % larger with 1,000 rows per stripe, and about three times as
 large with 100.
 
-CSV and JSON files are read into memory to find the types. `--schema` avoids this. A JSON file with
-one large array is always read as a whole, and needs about nine times its size: one object per line
-is better.
+A JSON file with one large array is read as a whole, so one object per line needs less memory.
 
 **Bloom filters** help to find single values in columns with many different ones, such as
 subscriber IDs. SQL can then skip the stripes without the value:
@@ -349,11 +373,13 @@ error: loading data from 'day3.csv': column 'cell' does not fit its type I64: ro
 
 In a text column that is not nullable, `NULL` and empty fields stay text. Data that fits costs no
 extra time. If something does not fit, the input is read again to find the new types, so the
-conversion takes longer. The schema file itself is never changed.
+conversion takes longer. From a pipe, which can be read only once, and in
+[BER records](#records-in-ber-and-der), whose modules say the types, it is always an error. The
+schema file itself is never changed.
 
-### Dates and decimals from CSV
+### Dates and decimals from CSV and JSON
 
-CSV has no types for dates and exact decimals, so name them in a schema. Change one from
+CSV and JSON have no types for dates and exact decimals, so name them in a schema. Change one from
 `infer-schema`, or write it by hand:
 
 ```console
@@ -377,10 +403,12 @@ $ protium sql "SELECT sum(price) AS total, max(day) AS last FROM prices" prices.
 ```
 
 - Dates look like `2026-01-31`, times and durations like `12:30:00`, and dates with a time like
-  `2026-01-31T12:00:00`, with a `T` in the middle and a `Z` at the end if you like. A fraction such
-  as `12:30:00.250` needs the unit `millis`, `micros` or `nanos`. Other forms do not fit, for
-  example a space instead of the `T`, or `+01:00` at the end. They stay text, which SQL can still
-  use: `at::timestamp` reads the form with a space.
+  `2026-01-31T12:00:00`, with a `T` in the middle and a `Z` at the end if you like. A column with a
+  `timezone` takes them as UTC, and one without as local time. A fraction such as `12:30:00.250`
+  needs the unit `millis`, `micros` or `nanos`. Other forms do not fit, for example a space instead
+  of the `T`, or `+01:00` at the end. They stay text, which SQL can still use: `at::timestamp` reads
+  the form with a space. Dates that do not exist, such as `2026-02-30`, do not fit either.
+- A decimal can have as many digits as its `precision`, and as many after the point as its `scale`.
 - The description of the format has [all types](FORMAT.md#types-and-their-leaves) as they are
   written here. `encodings` needs a list for every leaf in that table: one for a `date`, two for a
   `decimal128`. A column with empty fields is a `nullable`, with a list more in front:
@@ -422,11 +450,10 @@ $ protium sql "SELECT name, count(*) AS events
 ```
 
 Every file is a table with the name of the file, without folder and extension. `name=path` gives it
-another name: `protium sql "SELECT count(*) FROM jan" jan=2026-01.protium`. Do this if the name of
-the file starts with a digit, or has other characters than small letters, digits and `_`.
+another name: `protium sql "SELECT count(*) FROM jan" jan=2026-01.protium`.
 `SELECT * FROM jan UNION ALL SELECT * FROM feb` puts files with the same columns together.
 
-- Write names of columns exactly as in the file, with capital and small letters.
+- Write the names of files and columns exactly as they are, with capital and small letters.
 - Put a name in double quotes if it starts with a digit, has other characters than letters, digits
   and `_`, or is a word of SQL such as `user`. Without them, `5g_rsrp` is the number 5 in every row.
   The shell must not remove them: `protium sql 'SELECT "5g_rsrp" FROM cells' cells.protium`.
@@ -529,10 +556,11 @@ Per-column statistics:
 | Shared | Only if several columns or stripes have equal data. It is stored once, but counted for each of them |
 | Bloom filters, Group | Only if the file has [Bloom filters](#stripes-memory-and-bloom-filters) or [columns that repeat together](#smaller-files) |
 
-The values are stored in the file, so this is fast for large files too. The types `Date`,
-`Datetime`, `Time` and `Duration` are shown as numbers in the unit of the column, dates since 1970
-and times since midnight. `--no-values` leaves the values out, and `--json` prints everything as
-JSON, for other programs.
+The values are stored in the file, so this is fast for large files too. Lists, structs, maps and
+unions have none. The types `Date`, `Datetime`, `Time` and `Duration` are shown as numbers in the
+unit of the column, dates since 1970 and times since midnight. Of long texts, only the start is
+shown. `--no-values` leaves the values out, and `--json` prints everything as JSON, for other
+programs.
 
 ## verify
 
@@ -541,9 +569,10 @@ $ protium verify events.protium
 OK: 4 column(s) × 6 rows (1 stripe(s)) — 'events.protium'
 ```
 
-Reads the data of every column, compares its checksums and decodes every value. A damaged column is
-a line with `FAIL` and its name, and the exit status is 1. The other columns of such a file can
-still be read, for example with [`slice`](#slice). One column at a time is in memory.
+Reads everything in the file, compares all checksums and decodes every value. This includes what
+queries use to skip rows, such as the smallest and largest values. A damaged column is a line with
+`FAIL` and its name, and the exit status is 1. The other columns of such a file can still be read,
+for example with [`slice`](#slice). One column at a time is in memory.
 
 ## slice
 
@@ -554,8 +583,8 @@ OK: sliced 2 column(s) → 'subset.protium'
 
 `--columns` names the columns in the order of the new file. The stored bytes are copied as they
 are, so this is fast, and stripes, statistics and Bloom filters stay. The checksums are compared
-before copying. For some of the rows instead of some of the columns, use
-[`sql` with `COPY`](#write-the-result-to-a-file).
+before copying. The output can be the input: the new file replaces it when it is complete. For some
+of the rows instead of some of the columns, use [`sql` with `COPY`](#write-the-result-to-a-file).
 
 ## compare
 
@@ -596,7 +625,8 @@ OK: 1 schema(s) registered — schemas
 
 Such a file cannot be read without the directory. `convert`, `stats`, `verify` and `slice` have
 `--catalog`; `sql` does not, so copy the columns that you need with `slice` first, which puts the
-schema into the new file. `catalog verify` checks that no schema was changed.
+schema into the new file. `catalog verify` checks that readers can use all schemas, and names the
+files of those that they cannot.
 
 ## Records in BER and DER
 
@@ -667,7 +697,7 @@ warning. `cat *.ber | protium convert /dev/stdin --from ber …` puts several fi
 | `SEQUENCE`, `SET` | `Struct` |
 | `SEQUENCE OF`, `SET OF` | `List` |
 | `CHOICE` | `Union` |
-| `OPTIONAL`, `DEFAULT`, components after `...` | nullable. Default values are not filled in |
+| `OPTIONAL`, `DEFAULT`, components of a `SEQUENCE` or `SET` after `...` | nullable. Default values are not filled in |
 
 Some types of 3GPP are recognized by their names, if they are an `OCTET STRING`:
 
@@ -696,10 +726,9 @@ selection types (`a < T`), and names as tags.
 | `both --from and --to resolve to .protium` | Convert to Parquet first, and then back |
 | `stream did not contain valid UTF-8`, `invalid UTF-8 in field` | Unpack the file, or change its encoding: `iconv -f latin1 -t utf-8` |
 | `duplicate column name` | Give the columns different names in the first line |
+| `row 1 has 3 fields, but the first line has 2` | Say what is between the fields: `--delimiter ';'`. Texts that contain it must be in quotes. In R, write the file with `row.names = FALSE` |
 | `Disabled feature at compile time: flate2`, or `brotli` | The Parquet file uses gzip or Brotli. Write it again with zstd or snappy |
 | `Codec 'snappy' is not supported/enabled` | Write the Avro file again with deflate |
-| `Invalid field name` | Avro does not allow this name. Export to Parquet or JSON |
-| `catalog-mode file requires a schema resolver` | The schema of this file is [in a directory](#catalog): `--catalog DIR` |
 | `There is no registered file format with ext parquet` | `COPY` in SQL writes only `.csv`, `.json` and `.arrow` |
 | `these imported modules are missing` | Add the files of these modules with `--asn1` |
 | `choose the type to convert with --type` | Name the type of the records, or start with the module that defines them |

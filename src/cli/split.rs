@@ -9,7 +9,8 @@ use protium::schema::asn1::BerDecoder;
 use protium::{LogicalColumn, ProtiumWriter, Schema};
 
 use super::convert::{
-    ConvertOptions, Output, open_writer, optimize_sample_rows, print_written, write_columns,
+    ConvertOptions, Output, add_to_catalog, open_writer, optimize_sample_rows, print_written,
+    write_columns,
 };
 
 /// The file for one kind of record.
@@ -83,12 +84,15 @@ pub fn run(opts: &ConvertOptions<'_>, decoder: &BerDecoder) -> anyhow::Result<()
     let mut complete = Vec::new();
     for part in parts.into_iter().flatten() {
         part.writer.finish().context("finalising .protium file")?;
-        complete.push((part.output, part.path, part.rows));
+        complete.push((part.schema, part.output, part.path, part.rows));
     }
     if complete.is_empty() {
         eprintln!("the input has no records; no file was written");
     }
-    for (output, path, rows) in complete {
+    for (schema, ..) in &complete {
+        add_to_catalog(schema, opts.catalog_dir)?;
+    }
+    for (_, output, path, rows) in complete {
         output.commit()?;
         print_written(&path, Some(rows));
     }

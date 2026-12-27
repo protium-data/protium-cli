@@ -421,7 +421,7 @@ fn bloom_flag_writes_filters_for_the_named_columns() {
         .arg(&protium)
         .assert()
         .failure()
-        .stderr(predicates::str::contains("filters of column"));
+        .stderr(predicates::str::contains("FAIL column 'label'"));
 }
 
 #[test]

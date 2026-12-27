@@ -81,6 +81,100 @@ fn reuse(extension: &str, sample: &str, data: &str) -> (LogicalType, String, Str
     (lt, read(&dir, &back), message)
 }
 
+/// A type in the schema, a value in JSON, and what comes back for it. `None` if the value
+/// does not fit the type.
+type Case<'a> = (LogicalType, &'a str, Option<&'a str>);
+
+/// Convert a file that has one row, with a column for each of `cases`.
+///
+/// Values that do not fit must come back with the same text, with a warning, and must be an
+/// error with `--strict-schema`. Returns the warnings.
+fn check_values(extension: &str, cases: &[Case]) -> String {
+    let dir = TempDir::new().unwrap();
+    let csv = extension == "csv";
+    let row = |values: Vec<&str>| {
+        let names = (0..values.len()).map(|i| format!("c{i}"));
+        if csv {
+            let values = values.iter().map(|v| v.trim_matches('"'));
+            let (names, values): (Vec<_>, Vec<_>) = names.zip(values).unzip();
+            return format!("{}\n{}\n", names.join(","), values.join(","));
+        }
+        let fields = names.zip(values).map(|(name, v)| format!("\"{name}\":{v}"));
+        format!("{{{}}}\n", fields.collect::<Vec<_>>().join(","))
+    };
+    let input = row(cases.iter().map(|(_, value, _)| *value).collect());
+    let want = cases.iter().map(|(_, value, want)| want.unwrap_or(value));
+    let want = row(want.collect());
+
+    let file = format!("in.{extension}");
+    if csv || extension == "json" {
+        write(&dir, &file, &input);
+    } else {
+        write(&dir, "in.json", &input);
+        ok(&dir, &["convert", "in.json", "-o", "in.protium"]);
+        ok(&dir, &["convert", "in.protium", "-o", &file]);
+    }
+    let write_schema = |columns: std::ops::Range<usize>| {
+        let columns = columns.map(|i| {
+            let lt = &cases[i].0;
+            ColumnSpec::new(format!("c{i}"), lt.clone(), default_encodings(lt))
+        });
+        let json = Schema::new(columns.collect()).to_json().unwrap();
+        std::fs::write(dir.path().join("s.json"), json).unwrap();
+    };
+
+    write_schema(0..cases.len());
+    let convert = ["convert", &file, "-o", "x.protium", "--schema", "s.json"];
+    let warnings = ok(&dir, &convert);
+    let back = if csv { "back.csv" } else { "back.json" };
+    ok(&dir, &["convert", "x.protium", "-o", back]);
+    let texts = |file: &str| file.replace('"', "");
+    let got = read(&dir, back);
+    assert_eq!(texts(&got), texts(&want), "{extension}: {warnings}");
+    if extension == "json" {
+        write(&dir, &file, &format!("[{input}]"));
+        assert_eq!(ok(&dir, &convert), warnings, "array");
+        ok(&dir, &["convert", "x.protium", "-o", back]);
+        assert_eq!(read(&dir, back), got, "array");
+        write(&dir, &file, &input);
+    }
+
+    for (i, (lt, value, want)) in cases.iter().enumerate() {
+        let case = format!("{extension}: {value} as {lt:?}");
+        let names = [format!("warning: 'c{i}'"), format!("warning: 'c{i}.")];
+        let warned = names.iter().any(|name| warnings.contains(name));
+        assert_eq!(warned, want.is_none(), "{case}: {warnings}");
+        if want.is_none() {
+            write_schema(i..i + 1);
+            let error = fails(&dir, &[&convert[..], &["--strict-schema"]].concat());
+            for part in [format!("'c{i}' does not fit"), format!("row 1 has {value}")] {
+                assert!(texts(&error).contains(&texts(&part)), "{case}: {error}");
+            }
+        }
+    }
+    warnings
+}
+
+/// Like [`check_values`], for the values in a list in an object.
+fn check_nested_values(extension: &str, cases: &[Case]) {
+    let nested = |value: &str| format!("{{\"x\":[{value}]}}");
+    let values: Vec<_> = cases
+        .iter()
+        .map(|(_, value, want)| (nested(value), want.map(nested)))
+        .collect();
+    let cases = cases.iter().zip(&values).map(|((lt, ..), (value, want))| {
+        let list = LogicalType::List {
+            inner: Box::new(lt.clone()),
+        };
+        let field = FieldSpec::new("x", list.clone(), default_encodings(&list));
+        let lt = LogicalType::Struct {
+            fields: vec![field],
+        };
+        (lt, value.as_str(), want.as_deref())
+    });
+    check_values(extension, &cases.collect::<Vec<_>>());
+}
+
 #[test]
 fn csv_columns_get_a_type_that_all_values_fit() {
     let (int, float) = (primitive(DataType::I64), primitive(DataType::F64));
@@ -149,6 +243,27 @@ fn json_columns_get_a_type_that_all_values_fit() {
     assert!(message.contains(want), "{message}");
 }
 
+/// Objects without fields do not tell which ones they can have.
+#[test]
+fn empty_objects_keep_the_fields_of_the_schema() {
+    let field = |name: &str, lt: LogicalType| {
+        let encodings = default_encodings(&lt);
+        FieldSpec::new(name, lt, encodings)
+    };
+    let i64 = || primitive(DataType::I64);
+    let (lt, got, message) = reuse("json", r#"{"a":{"x":1,"y":2}}"#, r#"{"a":{}}"#);
+    let fields = vec![field("x", nullable(i64())), field("y", nullable(i64()))];
+    assert_eq!(lt, LogicalType::Struct { fields }, "{message}");
+    assert_eq!(got, "{\"a\":{\"x\":null,\"y\":null}}\n");
+
+    // The other way round, new fields are kept.
+    for data in [r#"{"x":"1","y":"2"}"#, r#"{"x":{"z":1.5}}"#] {
+        let data = format!("{{\"a\":{data}}}\n{{\"a\":{{}}}}\n");
+        let (_, got, message) = reuse("json", r#"{"a":{}}"#, &data);
+        assert_eq!(got, data, "{message}");
+    }
+}
+
 /// What a sample cannot show is taken from the schema, where it fits.
 #[test]
 fn other_fields_keep_their_types() {
@@ -159,7 +274,7 @@ fn other_fields_keep_their_types() {
     };
     let time = LogicalType::Datetime {
         unit: TimeUnit::Seconds,
-        timezone: None,
+        timezone: Some("UTC".into()),
     };
     let fields = vec![field("t", time), field("x", primitive(DataType::I64))];
     let lt = LogicalType::Struct { fields };
@@ -183,6 +298,27 @@ fn other_fields_keep_their_types() {
         "{message}"
     );
     assert!(!message.contains("a.t"), "{message}");
+
+    // Objects that are all empty fit any map.
+    let map = LogicalType::Map {
+        key: Box::new(LogicalType::Utf8),
+        value: Box::new(primitive(DataType::I64)),
+    };
+    let fields = vec![
+        field("m", map.clone()),
+        field("x", primitive(DataType::I64)),
+    ];
+    let lt = LogicalType::Struct { fields };
+    let json = Schema::new(vec![ColumnSpec::new("a", lt, vec![])]).to_json();
+    std::fs::write(dir.path().join("s.json"), json.unwrap()).unwrap();
+    write(&dir, "d.json", "{\"a\":{\"m\":{},\"x\":0.5}}\n");
+    let args = ["convert", "d.json", "-o", "x.protium", "--schema", "s.json"];
+    let message = ok(&dir, &args);
+    assert!(!message.contains("a.m"), "{message}");
+    let stored = self::schema(&dir.path().join("x.protium"));
+    let fields = vec![field("m", map), field("x", primitive(DataType::F64))];
+    let want = LogicalType::Struct { fields };
+    assert_eq!(stored.columns[0].logical_type, want);
     ok(&dir, &["convert", "x.protium", "-o", "back.json"]);
     assert_eq!(read(&dir, "back.json"), read(&dir, "d.json"));
 }
@@ -276,6 +412,26 @@ fn a_strict_schema_is_a_contract() {
     assert!(message.contains("--schema"), "{message}");
 }
 
+/// Only one of them could be the column of the schema.
+#[test]
+fn csv_columns_with_the_same_name_are_an_error() {
+    let dir = TempDir::new().unwrap();
+    write(&dir, "d.csv", "a,b,a\n1,2,3\n");
+    let convert = ["convert", "d.csv", "-o", "x.protium", "--schema", "s.json"];
+    write(&dir, "ab.csv", "a,b\n1,2\n");
+    ok(&dir, &["infer-schema", "ab.csv", "--out", "s.json"]);
+    for strict in [&[][..], &["--strict-schema"]] {
+        let message = fails(&dir, &[&convert[..], strict].concat());
+        assert!(message.contains("'d.csv'"), "{message}");
+        assert!(message.contains("column 'a' more than once"), "{message}");
+    }
+
+    write(&dir, "b.csv", "b\n2\n");
+    ok(&dir, &["infer-schema", "b.csv", "--out", "s.json"]);
+    let message = ok(&dir, &convert);
+    assert!(message.contains("does not have them: a, a"), "{message}");
+}
+
 /// Numbers of different kinds in one JSON field, without a schema.
 #[test]
 fn json_numbers_do_not_change() {
@@ -289,6 +445,29 @@ fn json_numbers_do_not_change() {
         (["1.5", "\"x\""], [r#"{"float":1.5}"#, r#"{"string":"x"}"#]),
         (["18446744073709551615", "1"], ["18446744073709551615", "1"]),
         (["2", "1.5"], ["2.0", "1.5"]),
+        // Too large for 64 bits.
+        (
+            ["89860012345678901234", "89860012345678901235"],
+            ["\"89860012345678901234\"", "\"89860012345678901235\""],
+        ),
+        (
+            ["89860012345678901234", "89860012345678900000"],
+            ["\"89860012345678901234\"", "\"89860012345678900000\""],
+        ),
+        (
+            ["-89860012345678901234", "1"],
+            [r#"{"string":"-89860012345678901234"}"#, r#"{"int":1}"#],
+        ),
+        (
+            ["89860012345678901234", "1.5"],
+            [r#"{"string":"89860012345678901234"}"#, r#"{"float":1.5}"#],
+        ),
+        (
+            [r#"{"b":[-89860012345678901234],"c":"\" 89860012345678901234 \\"}"#; 2],
+            [r#"{"b":["-89860012345678901234"],"c":"\" 89860012345678901234 \\"}"#; 2],
+        ),
+        // A float has all of the digits.
+        (["100000000000000000000", "1e300"], ["1e+20", "1e+300"]),
     ] {
         let lines = |values: [&str; 2]| values.map(|v| format!("{{\"a\":{v}}}\n")).concat();
         write(&dir, "d.json", &lines(values));
@@ -356,13 +535,378 @@ fn encodings_and_groups_stay() {
     assert_eq!(wider.column_groups, chosen.column_groups);
 }
 
+/// Days that do not exist, for example, must not become other days.
+#[test]
+fn dates_and_times_must_exist() {
+    let date = LogicalType::Date {
+        unit: DateUnit::Days,
+    };
+    let date_ms = LogicalType::Date {
+        unit: DateUnit::Millis,
+    };
+    let datetime = LogicalType::Datetime {
+        unit: TimeUnit::Millis,
+        timezone: Some("UTC".into()),
+    };
+    let local = LogicalType::Datetime {
+        unit: TimeUnit::Seconds,
+        timezone: None,
+    };
+    let time = LogicalType::Time {
+        unit: TimeUnit::Seconds,
+    };
+    let duration = LogicalType::Duration {
+        unit: TimeUnit::Seconds,
+    };
+    let cases = [
+        (&date, "\"2024-02-29\"", Some("\"2024-02-29\"")),
+        (&date, "\"2024-02-31\"", None),
+        (&date, "\"2023-02-29\"", None),
+        (&date_ms, "\"2024-04-30\"", Some("\"2024-04-30\"")),
+        (&date_ms, "\"2024-04-31\"", None),
+        // Text and JSON numbers are not days since 1970, and even less these.
+        (&date, "20240501", None),
+        (&date, "\"20240501\"", None),
+        (&date, "19844", None),
+        (&date_ms, "1714521600000", None),
+        // The year 24.
+        (&date, "\"24-05-01\"", None),
+        (
+            &datetime,
+            "\"2024-02-29T12:00:00Z\"",
+            Some("\"2024-02-29T12:00:00Z\""),
+        ),
+        (
+            &datetime,
+            "\"2024-02-29T12:00:00\"",
+            Some("\"2024-02-29T12:00:00Z\""),
+        ),
+        (
+            &local,
+            "\"2024-02-29T12:00:00Z\"",
+            Some("\"2024-02-29T12:00:00\""),
+        ),
+        (&datetime, "\"2024-02-30T12:00:00Z\"", None),
+        // A leap second. There is no number for it.
+        (&datetime, "\"2016-12-31T23:59:60Z\"", None),
+        (&datetime, "1714521600000", Some("\"2024-05-01T00:00:00Z\"")),
+        (&time, "\"23:59:59\"", Some("\"23:59:59\"")),
+        (&time, "\"24:00:00\"", None),
+        (&time, "\"25:00:00\"", None),
+        (&time, "\"23:59:60\"", None),
+        (&time, "3723", Some("\"01:02:03\"")),
+        (&time, "86400", None),
+        (&time, "-1", None),
+        (&duration, "\"-25:00:00\"", Some("\"-25:00:00\"")),
+        (&duration, "\"00:00:60\"", None),
+        (&duration, "86400", Some("\"24:00:00\"")),
+        (&duration, "\"-0\"", Some("\"00:00:00\"")),
+    ];
+    let cases = cases.map(|(lt, value, want)| (lt.clone(), value, want));
+    check_values("csv", &cases);
+    check_values("json", &cases);
+    check_nested_values("json", &cases);
+}
+
+#[test]
+fn decimals_have_at_most_the_digits_of_their_type() {
+    let decimal = |precision, scale| LogicalType::Decimal128 { precision, scale };
+    let wide = |precision, scale| LogicalType::Decimal256 { precision, scale };
+    let cases = [
+        (decimal(5, 2), "123.45", Some("123.45")),
+        (decimal(5, 2), "-999.99", Some("-999.99")),
+        (decimal(5, 2), "1000", None),
+        (decimal(5, 2), "1000.25", None),
+        (decimal(5, 2), "\"-1234567.25\"", None),
+        (wide(5, 2), "999.99", Some("999.99")),
+        (wide(5, 2), "1000", None),
+        // More digits than a float has.
+        (decimal(18, 2), "\"12345678901234567.89\"", None),
+        // An identifier, as in columns of integers.
+        (decimal(5, 2), "\"007\"", None),
+        (decimal(5, 2), "\"+5\"", None),
+        // Spaces are not a part of it, as in columns of dates.
+        (decimal(5, 2), "\" 5\"", Some("5.00")),
+        (decimal(5, 2), "\"1.50 \"", Some("1.50")),
+        // The same number as 0.
+        (decimal(5, 2), "-0", Some("0.00")),
+    ];
+    for extension in ["csv", "json", "parquet", "avro"] {
+        let warnings = check_values(extension, &cases);
+        let wider = "'c3' is stored as Decimal128(38,2) instead of Decimal128(5,2)";
+        assert!(warnings.contains(wider), "{extension}: {warnings}");
+    }
+    check_nested_values("json", &cases);
+}
+
+/// The types of a file with a decimal, `from`, and a schema, `to`.
+#[test]
+fn decimals_of_typed_files_fit_or_stay() {
+    let dir = TempDir::new().unwrap();
+    let decimal = |precision, scale| LogicalType::Decimal128 { precision, scale };
+    let wide = |precision, scale| LogicalType::Decimal256 { precision, scale };
+    let float = primitive(DataType::F64);
+    let write_schema = |lt: &LogicalType| {
+        let column = ColumnSpec::new("a", lt.clone(), default_encodings(lt));
+        let json = Schema::new(vec![column]).to_json().unwrap();
+        std::fs::write(dir.path().join("s.json"), json).unwrap();
+    };
+    for (from, value, to, fits) in [
+        (decimal(9, 2), "999.99", decimal(5, 2), true),
+        (decimal(9, 2), "1000.00", decimal(5, 2), false),
+        (decimal(9, 2), "1000.00", decimal(6, 2), true),
+        (decimal(5, 2), "999.99", decimal(9, 2), true),
+        (decimal(5, 2), "999.90", decimal(4, 1), true),
+        (decimal(5, 2), "999.99", decimal(5, 1), false),
+        (decimal(5, 2), "999.99", decimal(5, 3), false),
+        (
+            nullable(decimal(9, 2)),
+            "1000.00",
+            nullable(decimal(5, 2)),
+            false,
+        ),
+        // Floats must have all digits of whole numbers.
+        (decimal(38, 0), "9007199254740992", float.clone(), true),
+        (decimal(38, 0), "9007199254740993", float.clone(), false),
+        (wide(76, 0), "-9007199254740993", float.clone(), false),
+        (decimal(38, 0), "100000000000000000000", float.clone(), true),
+        (
+            decimal(38, 0),
+            "100000000000000000001",
+            float.clone(),
+            false,
+        ),
+        (decimal(38, 2), "9007199254740993.25", float.clone(), true),
+    ] {
+        let case = format!("{value} from {from:?} to {to:?}");
+        write_schema(&from);
+        write(&dir, "in.json", &format!("{{\"a\":\"{value}\"}}\n"));
+        let schema_option = ["--schema", "s.json", "--strict-schema"];
+        let args = ["convert", "in.json", "-o", "in.protium"];
+        ok(&dir, &[&args[..], &schema_option].concat());
+        write_schema(&to);
+        for file in ["in.parquet", "in.avro"] {
+            ok(&dir, &["convert", "in.protium", "-o", file]);
+            let args = ["convert", file, "-o", "x.protium"];
+            let strict = protium(&dir, &[&args[..], &schema_option].concat());
+            let error = String::from_utf8(strict.stderr).unwrap();
+            assert_eq!(strict.status.success(), fits, "{file} {case}: {error}");
+            let reason = format!("row 1 has {value}");
+            assert_eq!(error.contains(&reason), !fits, "{file} {case}: {error}");
+
+            ok(&dir, &[&args[..], &schema_option[..2]].concat());
+            let stored = schema(&dir.path().join("x.protium"));
+            let want = if fits { &to } else { &from };
+            assert_eq!(stored.columns[0].logical_type, *want, "{file} {case}");
+        }
+    }
+}
+
+/// They become neither infinite nor 0.
+#[test]
+fn numbers_must_be_in_the_range_of_their_type() {
+    let cases = [
+        (primitive(DataType::F64), "\"1e400\"", None),
+        (primitive(DataType::F64), "\"-1e400\"", None),
+        (primitive(DataType::F64), "\"1e-400\"", None),
+        (primitive(DataType::F32), "\"1e400\"", None),
+        (primitive(DataType::F32), "\"1e39\"", None),
+        (primitive(DataType::F32), "\"1e-46\"", None),
+    ];
+    check_values("csv", &cases[..4]);
+    check_values("json", &cases);
+    check_nested_values("json", &cases);
+    check_values("parquet", &cases);
+    check_values(
+        "csv",
+        &[(primitive(DataType::F64), "\"-inf\"", Some("-inf"))],
+    );
+}
+
+/// As exported files have them.
+#[test]
+fn floats_can_be_whole_numbers_beyond_64_bits() {
+    let large = "100000000000000000000";
+    let float = |value, want| (primitive(DataType::F64), value, want);
+    let cases = [
+        float("\"100000000000000000000\"", Some(large)),
+        float("\"100000000000000000001\"", None),
+        float("\"+100000000000000000000\"", None),
+        float("\"9223372036854775807\"", None),
+        (primitive(DataType::F32), "\"100000000000000000000\"", None),
+    ];
+    check_values("csv", &cases);
+}
+
+#[test]
+fn json_integers_that_are_too_large_for_64_bits_keep_their_digits() {
+    let decimal = LogicalType::Decimal128 {
+        precision: 38,
+        scale: 0,
+    };
+    let large = "89860012345678901234";
+    let float = "100000000000000000000";
+    let cases = [
+        (LogicalType::Utf8, large, Some(large)),
+        (LogicalType::Utf8, float, Some(float)),
+        (LogicalType::Utf8, "1e300", Some("1e+300")),
+        (decimal, large, Some(large)),
+        (primitive(DataType::I64), large, None),
+        (primitive(DataType::F64), large, None),
+        // A float has all of its digits.
+        (primitive(DataType::F64), float, Some("1e+20")),
+    ];
+    check_values("json", &cases);
+    check_nested_values("json", &cases);
+}
+
+/// Decimals have more digits than floats, which JSON numbers are elsewhere.
+#[test]
+fn json_numbers_keep_their_digits_in_decimal_columns() {
+    let decimal = |precision, scale| LogicalType::Decimal128 { precision, scale };
+    let wide = LogicalType::Decimal256 {
+        precision: 76,
+        scale: 2,
+    };
+    let float = primitive(DataType::F64);
+    let union = |name: &str, lt| LogicalType::Union {
+        variants: vec![("int".into(), primitive(DataType::I64)), (name.into(), lt)],
+    };
+    let list = |inner| LogicalType::List {
+        inner: Box::new(inner),
+    };
+    let object = |fields: &[(&str, &LogicalType)]| LogicalType::Struct {
+        fields: fields
+            .iter()
+            .map(|(name, lt)| FieldSpec::new(*name, (*lt).clone(), default_encodings(lt)))
+            .collect(),
+    };
+    let long = decimal(38, 20);
+    let map = LogicalType::Map {
+        key: Box::new(LogicalType::Utf8),
+        value: Box::new(nullable(long.clone())),
+    };
+    let fields = object(&[
+        ("d", &long),
+        ("f", &float),
+        ("l", &list(long.clone())),
+        ("m", &map),
+        ("n", &union("float", float.clone())),
+        ("u", &union("o", object(&[("d", &long)]))),
+    ]);
+
+    let digits = "0.12345678901234567891";
+    let rounded = "0.12345678901234568";
+    let variant = format!("{{\"float\":{rounded}}}");
+    let nested = |float: &str, n: &str, u: &str| {
+        format!(
+            "{{\"d\":{digits},\"f\":{float},\"l\":[{digits}],\"m\":{{\"k\":{digits}}},\
+             \"n\":{n},\"u\":{u}}}"
+        )
+    };
+    let u = format!("{{\"d\":{digits}}}");
+    let value = nested(digits, digits, &u);
+    let want = nested(rounded, &variant, &format!("{{\"o\":{u}}}"));
+    let mut cases = vec![
+        (long.clone(), digits, Some(digits)),
+        (nullable(long), digits, Some(digits)),
+        (float.clone(), digits, Some(rounded)),
+        (union("float", float), digits, Some(&variant)),
+        (fields, &value, Some(&want)),
+    ];
+    for (lt, value) in [
+        (wide, "-12345678901234567.25"),
+        (decimal(38, 15), "48.208174000000003"),
+        // The nearest float ends with 1.25, and is printed with 1.2.
+        (decimal(38, 1), "604356472508551.3"),
+    ] {
+        cases.push((lt, value, Some(value)));
+    }
+    let exponent = "1234567890.12345678901e11";
+    cases.push((decimal(38, 0), exponent, Some("123456789012345678901")));
+    check_nested_values("json", &cases);
+
+    cases.push((decimal(5, 2), "12345678901234567.25", None));
+    cases.push((decimal(5, 2), "1e-7", None));
+    let warnings = check_values("json", &cases);
+    let wider = "is stored as Decimal128(38,2) instead of Decimal128(5,2)";
+    assert!(warnings.contains(wider), "{warnings}");
+}
+
+/// As in exported files.
+#[test]
+fn bytes_are_hexadecimal_digits_in_text_files() {
+    let bytes = LogicalType::Binary;
+    let cases = [
+        (bytes.clone(), "\"00ff\"", Some("00ff")),
+        (bytes.clone(), "\"00FF\"", Some("00ff")),
+        (bytes.clone(), "\"abc\"", None),
+        (bytes.clone(), "\"xyz!\"", None),
+        (bytes.clone(), "\"+f\"", None),
+        (bytes.clone(), "\"aéb\"", None),
+    ];
+    check_values("csv", &cases);
+    check_values("json", &cases);
+    check_nested_values("json", &cases);
+
+    // The texts of files with types have the bytes themselves, and numbers have none.
+    let cases = [
+        (bytes.clone(), "\"00ff\"", Some("30306666")),
+        (bytes.clone(), "12", None),
+        (bytes, "true", None),
+    ];
+    check_values("parquet", &cases);
+    check_values("avro", &cases);
+}
+
+/// Files that say which types they have can have dates as numbers of days, or of
+/// milliseconds.
+#[test]
+fn whole_numbers_of_typed_files_can_be_dates() {
+    let date = LogicalType::Date {
+        unit: DateUnit::Days,
+    };
+    let date_ms = LogicalType::Date {
+        unit: DateUnit::Millis,
+    };
+    let time = LogicalType::Time {
+        unit: TimeUnit::Seconds,
+    };
+    let cases = [
+        (&date, "19844", Some("\"2024-05-01\"")),
+        (&date, "19844.0", Some("\"2024-05-01\"")),
+        (&date, "-719528", Some("\"0000-01-01\"")),
+        (&date, "-719529", None),
+        (&date, "2932896", Some("\"9999-12-31\"")),
+        (&date, "2932897", None),
+        // Not a number of days.
+        (&date, "20240501", None),
+        (&date_ms, "1714521600000", Some("\"2024-05-01\"")),
+        (&date_ms, "1714521600001", None),
+        (&date_ms, "253402300800000", None),
+        // Text is text, also in these files.
+        (&date, "\"2024-05-01\"", Some("\"2024-05-01\"")),
+        (&date, "\"2024-02-31\"", None),
+        (&date, "\"19844\"", None),
+        (&time, "86399", Some("\"23:59:59\"")),
+        (&time, "86400", None),
+        (&time, "-1", None),
+        (&time, "-0.0", Some("\"00:00:00\"")),
+    ];
+    let cases = cases.map(|(lt, value, want)| (lt.clone(), value, want));
+    for extension in ["parquet", "avro"] {
+        check_values(extension, &cases);
+        check_nested_values(extension, &cases);
+    }
+}
+
 /// Parquet files have times as numbers of a unit, which must not end up as text.
 #[test]
 fn times_keep_their_meaning() {
     let dir = TempDir::new().unwrap();
     let time = |unit| LogicalType::Datetime {
         unit,
-        timezone: None,
+        timezone: Some("UTC".into()),
     };
     let date = LogicalType::Date {
         unit: DateUnit::Days,

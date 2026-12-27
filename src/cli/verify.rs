@@ -1,78 +1,48 @@
-//! `protium verify` — read all columns from a `.protium` file and verify integrity.
+//! `protium verify` — read everything in a `.protium` file and verify integrity.
 
-use std::collections::HashSet;
-use std::fs::File;
 use std::path::Path;
 
-use anyhow::Context;
-use protium::catalog::Catalog;
-use protium::{CoderRegistry, ProtiumReader};
+use protium::ProtiumError;
 
 /// Run the `verify` subcommand.
 ///
-/// Opens the `.protium` file, reads every column in every stripe, and verifies
-/// CRC32C integrity.  The CRC check is built into [`ProtiumReader`], so any
-/// corruption surfaces as a [`protium::ProtiumError::Corrupted`] error.
-///
-/// When `catalog_dir` is `Some`, uses [`ProtiumReader::new_with_resolver`] so
-/// catalog-mode files are readable.
+/// Opens the `.protium` file, and reads the values and the metadata of every column, see
+/// [`ProtiumReader::verify_column`](protium::ProtiumReader::verify_column). `catalog_dir` is
+/// only needed for files in catalog mode.
 ///
 /// On success, prints a summary:
 /// ```text
-/// OK: 42 columns × 100000 rows (3 stripes)
+/// OK: 42 column(s) × 100000 rows (3 stripe(s)) — 'events.protium'
 /// ```
 pub fn run(path: &Path, catalog_dir: Option<&Path>) -> anyhow::Result<()> {
-    let registry = CoderRegistry::default();
-    let file = File::open(path).with_context(|| format!("opening '{}'", path.display()))?;
-
-    let mut reader = if let Some(cat_dir) = catalog_dir {
-        let catalog = Catalog::open(cat_dir)
-            .with_context(|| format!("opening catalog at '{}'", cat_dir.display()))?;
-        ProtiumReader::new_with_resolver(file, &registry, catalog.resolver())
-            .with_context(|| format!("reading '{}' with catalog resolver", path.display()))?
-    } else {
-        ProtiumReader::new(file, &registry)
-            .with_context(|| format!("reading '{}'", path.display()))?
-    };
-
-    let schema = reader.schema().clone();
-    let row_count = reader.row_count();
-    let stripe_count = reader.stripe_count();
-
-    let mut ok = 0usize;
-    let mut failed = HashSet::new();
-
-    for spec in &schema.columns {
-        match reader.read_column(&spec.name) {
-            Ok(_) => ok += 1,
-            Err(e) => {
-                eprintln!("  FAIL column '{}': {e}", spec.name);
-                failed.insert(&spec.name);
-            }
+    let mut reader = super::reader::open(path, catalog_dir)?;
+    let columns: Vec<String> = reader.column_names().map(str::to_owned).collect();
+    let mut failed = 0usize;
+    for name in &columns {
+        if let Err(e) = reader.verify_column(name) {
+            let reason = match e {
+                ProtiumError::Corrupted { reason, .. } => reason,
+                other => other.to_string(),
+            };
+            eprintln!("  FAIL column '{name}': {reason}");
+            failed += 1;
         }
     }
-
-    for si in 0..stripe_count {
-        for spec in &schema.columns {
-            if let Err(e) = reader.stripe_column_filter(si, &spec.name) {
-                eprintln!("  FAIL stripe {si} filters of column '{}': {e}", spec.name);
-                failed.insert(&spec.name);
-            }
-        }
-    }
-
-    if !failed.is_empty() {
+    if failed > 0 {
         anyhow::bail!(
-            "{} column(s) failed verification in '{}'",
-            failed.len(),
+            "{failed} column(s) failed verification in '{}'",
             path.display()
         );
     }
 
-    println!(
-        "OK: {} column(s) × {row_count} rows ({stripe_count} stripe(s)) — '{}'",
-        ok,
-        path.display()
-    );
-    Ok(())
+    super::stdout::print(|out| {
+        writeln!(
+            out,
+            "OK: {} column(s) × {} rows ({} stripe(s)) — '{}'",
+            columns.len(),
+            reader.row_count(),
+            reader.stripe_count(),
+            path.display()
+        )
+    })
 }

@@ -14,7 +14,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 use predicates::prelude::*;
@@ -272,6 +272,127 @@ fn protium_to_csv_explicit_flags() {
 
     let out = fs::read_to_string(&csv_out).unwrap();
     assert!(out.contains("label"), "output CSV missing 'label': {out}");
+}
+
+/// As in `for f in *.protium; do protium convert $f -o /dev/stdout --to csv; done >> all.csv`.
+#[test]
+fn stdout_keeps_what_others_wrote() {
+    let dir = TempDir::new().unwrap();
+    let csv = write_csv_fixture(&dir);
+    let source = dir.path().join("data.protium");
+    let convert = |input: &Path, output: &Path| {
+        let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("protium"));
+        command.arg("convert").arg(input).arg("-o").arg(output);
+        command
+    };
+    assert!(convert(&csv, &source).status().unwrap().success());
+
+    for format in ["csv", "json", "parquet", "avro"] {
+        let one = dir.path().join("one").with_extension(format);
+        assert!(convert(&source, &one).status().unwrap().success());
+        let all = dir.path().join("all").with_extension(format);
+        fs::write(&all, "before\n").unwrap();
+        let appended = fs::File::options().append(true).open(&all).unwrap();
+        for _ in 0..2 {
+            let mut export = convert(&source, "/dev/stdout".as_ref());
+            export.args(["--to", format]);
+            export.stdout(appended.try_clone().unwrap());
+            assert!(export.status().unwrap().success());
+        }
+        let (one, all) = (fs::read(&one).unwrap(), fs::read(&all).unwrap());
+        assert!(all.starts_with(b"before\n"), "{format}");
+        // Some bytes of Avro files are random, but the size is always the same.
+        assert_eq!(all.len(), "before\n".len() + 2 * one.len(), "{format}");
+    }
+}
+
+/// JSON has no NaN and no infinity, but CSV has them outside of lists, maps and unions.
+#[test]
+fn a_warning_names_the_columns_that_lose_nan() {
+    use protium::schema::encodings::default_encodings;
+    use protium::{ColumnData, ColumnSpec, LogicalColumn, LogicalType};
+
+    let floats = |values: [f64; 2]| LogicalColumn::Primitive(ColumnData::F64(values.into()));
+    let float = LogicalType::Primitive {
+        data_type: protium::DataType::F64,
+    };
+    let list = LogicalType::List {
+        inner: Box::new(float.clone()),
+    };
+    let lists = |values| LogicalColumn::List {
+        offsets: vec![0, 2],
+        values: Box::new(floats(values)),
+    };
+    let columns = [
+        ("whole", float.clone(), floats([1.0, 2.0])),
+        ("nan", float.clone(), floats([1.0, f64::NAN])),
+        ("inf", float, floats([f64::NEG_INFINITY, 2.0])),
+        ("list", list.clone(), lists([1.0, 2.0])),
+        ("nans", list, lists([1.0, f64::NAN])),
+    ];
+    // Two rows, but one in the lists.
+    let (flat, nested) = columns.split_at(3);
+    let dir = TempDir::new().unwrap();
+    for (columns, format, warning) in [
+        (flat, "json", Some("nan, inf")),
+        (flat, "csv", None),
+        (flat, "parquet", None),
+        (nested, "json", Some("nans")),
+        (nested, "csv", Some("nans")),
+        (nested, "avro", None),
+    ] {
+        let specs = columns.iter();
+        let specs =
+            specs.map(|(name, lt, _)| ColumnSpec::new(*name, lt.clone(), default_encodings(lt)));
+        let path = dir.path().join("in.protium");
+        let file = fs::File::create(&path).unwrap();
+        let schema = protium::Schema::new(specs.collect());
+        let registry = protium::CoderRegistry::default();
+        let mut writer = protium::ProtiumWriter::new(file, schema, &registry).unwrap();
+        for (name, _, column) in columns {
+            writer.write_column(name, column.clone()).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let out = dir.path().join("out").with_extension(format);
+        let mut convert = protium_cmd();
+        let ran = convert.arg("convert").arg(&path).arg("-o").arg(&out);
+        let warning = warning.map_or(String::new(), |names| {
+            format!(
+                "warning: null instead of NaN and infinity, which JSON does not have: {names}\n"
+            )
+        });
+        let wrote = format!("{warning}wrote '{}'\n", out.display());
+        ran.assert().success().stderr(wrote);
+    }
+}
+
+/// A pipe cannot be read a second time to find other types.
+#[test]
+fn data_with_a_schema_go_from_a_pipe_to_stdout() {
+    let dir = TempDir::new().unwrap();
+    let csv = write_csv_fixture(&dir);
+    let schema = dir.path().join("schema.json");
+    let mut infer = protium_cmd();
+    infer.arg("infer-schema").arg(&csv);
+    infer.arg("--out").arg(&schema).assert().success();
+    let convert = |input: &Path, output: &Path| {
+        let mut command = protium_cmd();
+        command.arg("convert").arg(input).arg("-o").arg(output);
+        command.arg("--schema").arg(&schema);
+        command.args(["--from", "csv", "--to", "protium"]);
+        command
+    };
+    let file = dir.path().join("data.protium");
+    convert(&csv, &file).assert().success();
+    let mut pipe = convert("/dev/stdin".as_ref(), "/dev/stdout".as_ref());
+
+    let piped = pipe.write_stdin(fs::read(&csv).unwrap()).assert().success();
+    assert_eq!(piped.get_output().stdout, fs::read(&file).unwrap());
+    pipe.write_stdin("id,value,label\n1.25,1,a\n")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("1.25"));
 }
 
 // ---------------------------------------------------------------------------
@@ -681,7 +802,7 @@ fn comma_is_the_default_delimiter() {
 }
 
 // ---------------------------------------------------------------------------
-// 13. Bad delimiter: multi-char or empty → non-zero exit with clear error
+// 13. Bad delimiter: multi-char, empty, quote or line break → non-zero exit with clear error
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -723,6 +844,26 @@ fn bad_delimiter_empty_fails() {
             predicate::str::contains("single ASCII character")
                 .or(predicate::str::contains("error")),
         );
+}
+
+/// These characters have a meaning of their own in CSV files.
+#[test]
+fn bad_delimiter_quote_or_line_break_fails() {
+    let dir = TempDir::new().unwrap();
+    let csv = write_csv_fixture(&dir);
+    for delimiter in ["\"", "\n", "\r"] {
+        protium_cmd()
+            .arg("convert")
+            .arg(&csv)
+            .arg("-o")
+            .arg(dir.path().join("data.protium"))
+            .args(["--delimiter", delimiter])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "other than a quote or a line break",
+            ));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -807,13 +948,109 @@ fn csv_values_survive_as_written() {
 fn csv_errors_name_the_reason() {
     let dir = TempDir::new().unwrap();
     let csv_in = dir.path().join("in.csv");
-    fs::write(&csv_in, "a,a\n1,2\n").unwrap();
-    protium_cmd()
-        .arg("convert")
-        .arg(&csv_in)
-        .arg("-o")
-        .arg(dir.path().join("a.protium"))
-        .assert()
+    let run = |command: &str, options: &[&str]| {
+        let mut run = protium_cmd();
+        run.arg(command).arg(&csv_in).args(options);
+        run.current_dir(&dir).assert()
+    };
+    fs::write(&csv_in, "a,b\n1,2\n").unwrap();
+    run("optimize-schema", &["--out", "s.json"]).success();
+
+    fs::write(&csv_in, "a,a,b,x,x\n1,2,3,4,5\n").unwrap();
+    run("convert", &["-o", "a.protium"])
         .failure()
         .stderr(predicate::str::contains("duplicate column name"));
+    let error = "the first line has the column 'a' more than once";
+    for strict in [&[][..], &["--strict-schema"]] {
+        run(
+            "convert",
+            &[&["-o", "a.protium", "--schema", "s.json"], strict].concat(),
+        )
+        .failure()
+        .stderr(predicate::str::contains(error));
+    }
+    // Columns that the schema does not have can have any names.
+    fs::write(&csv_in, "a,b,x,x\n1,2,3,4\n").unwrap();
+    run("convert", &["-o", "a.protium", "--schema", "s.json"]).success();
+}
+
+/// Such as nulls in a file with one column, where a blank line would not be a row.
+#[test]
+fn csv_files_with_one_column_keep_all_rows() {
+    let dir = TempDir::new().unwrap();
+    let convert = |from: &str, to: &str| {
+        let args = ["convert", from, "-o", to];
+        let output = protium_cmd().current_dir(&dir).args(args).assert();
+        output.success();
+        fs::read(dir.path().join(to)).unwrap()
+    };
+    let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).unwrap();
+    for (json, csv) in [
+        ("1 null 3 null", "a\n1\n\"\"\n3\n\"\"\n"),
+        ("null null", "a\n\"\"\n\"\"\n"),
+        (r#""x" "" "y" "#, "a\nx\n\"\"\ny\n"),
+        (r#"{"b":"x"} {"b":null} null"#, "a.b\nx\n\"\"\n\"\"\n"),
+    ] {
+        let rows = json.split_whitespace().map(|v| format!("{{\"a\":{v}}}\n"));
+        write("in.json", &rows.collect::<String>());
+        convert("in.json", "1.protium");
+        let exported = convert("1.protium", "1.csv");
+        assert_eq!(String::from_utf8(exported).unwrap(), csv);
+        convert("1.csv", "2.protium");
+        let again = convert("2.protium", "2.csv");
+        assert_eq!(String::from_utf8(again).unwrap(), csv);
+    }
+
+    // Blank lines have no values, so they do not make the column nullable.
+    write("blank.csv", "a\n1\n\n3\n\n");
+    write("rows.csv", "a\n1\n3\n");
+    let same = convert("blank.csv", "1.protium") == convert("rows.csv", "2.protium");
+    assert!(same, "blank lines change the file");
+}
+
+/// Such as the texts `Smith, John` without quotes. The values would be in the wrong columns.
+#[test]
+fn csv_rows_with_more_fields_than_the_header_are_an_error() {
+    let dir = TempDir::new().unwrap();
+    let run = |args: &[&str]| {
+        let output = protium_cmd().current_dir(&dir).args(args).output().unwrap();
+        let message = String::from_utf8(output.stderr).unwrap();
+        (output.status.success(), message)
+    };
+    fs::write(dir.path().join("good.csv"), "a,b\n1,2,\n3,4,,\n5\n").unwrap();
+    fs::write(dir.path().join("bad.csv"), "a,b\n1,2\n3,4,x\n5,6\n").unwrap();
+    assert!(run(&["infer-schema", "good.csv", "--out", "s.json"]).0);
+
+    let convert = ["convert", "bad.csv", "-o", "bad.protium"];
+    for args in [
+        &["infer-schema", "bad.csv"][..],
+        &["optimize-schema", "bad.csv"],
+        &["optimize-schema", "good.csv", "bad.csv"],
+        &["compare", "bad.csv"],
+        &convert,
+        &[&convert[..], &["--optimize"]].concat(),
+        &[&convert[..], &["--schema", "s.json"]].concat(),
+        &[&convert[..], &["--schema", "s.json", "--strict-schema"]].concat(),
+    ] {
+        let (success, message) = run(args);
+        assert!(!success, "{args:?}");
+        for part in [
+            "bad.csv",
+            "row 2 has 3 fields, but the first line has 2",
+            "quotes",
+        ] {
+            assert!(message.contains(part), "{args:?}: {message}");
+        }
+        assert!(!dir.path().join("bad.protium").exists(), "{args:?}");
+    }
+
+    // Some programs end every row with a delimiter.
+    for schema in [&[][..], &["--schema", "s.json", "--strict-schema"]] {
+        let args = ["convert", "good.csv", "-o", "good.protium"];
+        let (success, message) = run(&[&args[..], schema].concat());
+        assert!(success, "{message}");
+        assert!(run(&["convert", "good.protium", "-o", "back.csv"]).0);
+        let back = fs::read_to_string(dir.path().join("back.csv")).unwrap();
+        assert_eq!(back, "a,b\n1,2\n3,4\n5,\n");
+    }
 }

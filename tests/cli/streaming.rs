@@ -418,15 +418,13 @@ fn chunked_avro_streaming() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 5: JSON-array fallback path
+// Test 5: JSON array
 //
-// A top-level JSON array cannot be streamed line-by-line (no SAX parser).
-// The loader falls back to in-memory load + slice.
 // 5 records, --stripe-rows 2 → 3 stripes (2+2+1).
 // ---------------------------------------------------------------------------
 
 #[test]
-fn json_array_fallback_to_slice() {
+fn json_array_in_several_stripes() {
     let dir = TempDir::new().unwrap();
     let json_path = dir.path().join("array.json");
 
@@ -451,10 +449,47 @@ fn json_array_fallback_to_slice() {
 
     let (stripes, rows) = protium_meta(&protium_path);
     assert_eq!(rows, 5, "expected 5 rows");
-    assert_eq!(
-        stripes, 3,
-        "expected 3 stripes (2+2+1) for JSON-array fallback"
-    );
+    assert_eq!(stripes, 3, "expected 3 stripes (2+2+1)");
+}
+
+/// Fields in another order, fields that a record does not have, and fields that the schema
+/// does not have.
+#[test]
+fn json_records_with_different_fields_in_several_stripes() {
+    let dir = TempDir::new().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let run = |args: &[&str]| {
+        let mut run = protium_cmd();
+        run.current_dir(&dir).args(args).assert().success()
+    };
+    fs::write(path("first.json"), "{\"id\":0,\"label\":null}\n").unwrap();
+    run(&["optimize-schema", "first.json", "--out", "s.json"]);
+    let records = [
+        r#"{"id":1,"label":"a"}"#,
+        r#"{"label":"b","id":2,"more":{"x":1}}"#,
+        r#"{"id":3}"#,
+        r#"{"more":1,"id":4,"label":null,"other":"y"}"#,
+        r#"{"label":"e","id":5}"#,
+    ];
+    let array = format!("[{}]", records.join(",\n"));
+    for (name, json) in [("in.ndjson", records.join("\n")), ("in.json", array)] {
+        fs::write(path(name), json).unwrap();
+        for (rows, stripes) in [("0", 1), ("2", 3), ("5", 1)] {
+            let convert = ["convert", name, "-o", "a.protium", "--schema", "s.json"];
+            run(&[&convert[..], &["--stripe-rows", rows]].concat())
+                .stderr(predicates::str::contains("does not have them: more, other"));
+            assert_eq!(protium_meta(&path("a.protium")), (stripes, 5));
+            run(&["convert", "a.protium", "-o", "out.json"]);
+            assert_eq!(
+                fs::read_to_string(path("out.json")).unwrap(),
+                "{\"id\":1,\"label\":\"a\"}\n\
+                 {\"id\":2,\"label\":\"b\"}\n\
+                 {\"id\":3,\"label\":null}\n\
+                 {\"id\":4,\"label\":null}\n\
+                 {\"id\":5,\"label\":\"e\"}\n"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

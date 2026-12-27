@@ -7,7 +7,8 @@ use protium::Schema;
 use protium::optimizer::Optimizer;
 
 use super::loader::{
-    Format, LoadOptions, LoadedData, check_null_values, load_data_for_fmt, load_data_sample,
+    Format, LoadOptions, LoadedData, SAVE_INPUT, check_null_values, check_reads_again,
+    load_data_for_fmt, load_data_sample,
 };
 
 /// Rows on which encodings are measured by default: as many as `convert` writes in a
@@ -46,6 +47,7 @@ pub fn run(
                 input.display()
             );
         }
+        check_reads_again(input, SAVE_INPUT)?;
     }
     check_null_values(opts.null_values, fmt)?;
     let schema = optimize(&inputs, fmt, opts, sample_rows, zstd_level)?;
@@ -57,7 +59,7 @@ pub fn run(
             .with_context(|| format!("writing schema to '{}'", out.display()))?;
         eprintln!("optimized schema written to '{}'", out.display());
     } else {
-        println!("{json}");
+        super::stdout::print(|out| writeln!(out, "{json}"))?;
     }
     Ok(())
 }

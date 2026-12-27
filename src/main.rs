@@ -18,10 +18,21 @@
 // Safety-first: deny panicking unwrap/expect/panic in binary code too (the
 // library is covered by the same deny in lib.rs). See lib.rs for rationale.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// `println!` panics if the reader has ended, as after `| head`. Use `cli::stdout::print`.
+#![deny(clippy::print_stdout)]
 
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
+
+/// Like `eprintln!` of the standard library, but without a panic if nobody reads the notes
+/// (`2>&1 | head`): the files that a command writes are needed all the same.
+macro_rules! eprintln {
+    ($($message:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($message)*);
+    }};
+}
 
 mod cli;
 
@@ -31,14 +42,30 @@ mod cli;
 
 /// Parse a `--delimiter` string into a single ASCII byte.
 ///
-/// Accepts any single ASCII character (e.g. `","`, `";"`, `"|"`).
+/// Accepts any single ASCII character (e.g. `","`, `";"`, `"|"`) other than
+/// those that CSV needs itself: the quote and the line breaks.
 /// Returns an error for empty strings, multi-character strings, or
 /// non-ASCII characters.
 fn parse_delimiter(s: &str) -> anyhow::Result<u8> {
     match s.as_bytes() {
-        [b] if b.is_ascii() => Ok(*b),
-        _ => anyhow::bail!("--delimiter must be a single ASCII character, got {s:?}"),
+        [b] if b.is_ascii() && !b"\"\r\n".contains(b) => Ok(*b),
+        _ => anyhow::bail!(
+            "--delimiter must be a single ASCII character other than a quote or a line break, \
+             got {s:?}"
+        ),
     }
+}
+
+/// The messages of an error and of its causes. Many errors have the text of their cause in
+/// their own, which is not repeated.
+fn message(error: &anyhow::Error) -> String {
+    let mut message = error.to_string();
+    for cause in error.chain().skip(1).map(ToString::to_string) {
+        if !message.contains(&cause) {
+            message = format!("{message}: {cause}");
+        }
+    }
+    message
 }
 
 // ---------------------------------------------------------------------------
@@ -169,7 +196,7 @@ enum Commands {
         /// The level where zstd is used, 1 to 22. Without this option it is 3, or 7 for
         /// columns that get more than 3 % smaller with it. Higher levels take longer to
         /// write, but not to read.
-        #[arg(long, value_name = "LEVEL")]
+        #[arg(long, value_name = "LEVEL", value_parser = clap::value_parser!(i32).range(1..=22))]
         zstd_level: Option<i32>,
     },
 
@@ -278,8 +305,9 @@ struct ConvertArgs {
     /// `optimize-schema`. Only for writing .protium
     ///
     /// If a value does not fit its type in the schema, the column gets a type that
-    /// all values fit, and a warning says so. Columns that the schema does not have
-    /// are left out, also with a warning.
+    /// all values fit, and a warning says so. If the input is a pipe, which can be
+    /// read only once, it is an error. Columns that the schema does not have are left
+    /// out, also with a warning.
     #[arg(long, value_name = "SCHEMA.json")]
     schema: Option<PathBuf>,
     /// Treat the schema as a contract: fail if a value does not fit its type, or if
@@ -381,9 +409,10 @@ enum CatalogOp {
         /// The directory with the schemas
         dir: PathBuf,
     },
-    /// Check that no schema in a catalog was changed.
+    /// Check that readers can use the schemas in a catalog.
     ///
-    /// Compares the hash of every schema with the name of its file.
+    /// Compares the hash of every schema with the name of its file, and names all files that
+    /// cannot be used.
     #[command(arg_required_else_help = true)]
     Verify {
         /// The directory with the schemas
@@ -487,8 +516,11 @@ fn main() {
         Commands::Sql { query, files } => cli::sql::run(&query, &files),
     };
 
-    if let Err(e) = result {
-        eprintln!("error: {e:#}");
-        std::process::exit(1);
+    match result {
+        Err(e) if !cli::stdout::is_closed(&e) => {
+            eprintln!("error: {}", message(&e));
+            std::process::exit(1);
+        }
+        _ => {}
     }
 }

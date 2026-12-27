@@ -42,9 +42,10 @@ pub fn widen(
         return Ok(None);
     }
 
-    // For the others, the types of this input, which all of its values fit.
+    // For the others, the types of this input, which all of its values fit. `better` has
+    // types that are closer to those of the schema, but may not fit.
     let mut wider = schema.clone();
-    let mut nested = Vec::new();
+    let mut better = Vec::new();
     let inferred = match only_nulls.iter().all(|&only| only) {
         true => None,
         false => Some(infer_schema_for_fmt(input, fmt, opts)?),
@@ -56,12 +57,22 @@ pub fn widen(
         }
         match of_input.map(|c| &c.logical_type) {
             Some(lt) if !only_nulls[i] => {
-                let candidates = [true, false].map(|trust| merge(&spec.logical_type, lt, trust));
+                let mut types = Vec::new();
+                if let Some(decimal) = longest_decimal(&spec.logical_type, lt) {
+                    types.push(decimal);
+                } else if !is_flat(lt) {
+                    types.extend([true, false].map(|trust| merge(&spec.logical_type, lt, trust)));
+                }
+                // Some files have decimals with more digits than they declare.
+                let longest = with_longest_decimals(lt);
+                if longest != *lt {
+                    types.extend([lt.clone(), longest]);
+                }
+                if !types.is_empty() {
+                    better.push((i, types));
+                }
                 spec.logical_type = lt.clone();
                 spec.encodings = default_encodings(lt);
-                if !is_flat(lt) {
-                    nested.push((i, candidates));
-                }
             }
             _ => {
                 let lt = nullable(spec.logical_type.clone());
@@ -72,7 +83,7 @@ pub fn widen(
             }
         }
     }
-    for (i, lt) in fitting(input, fmt, opts, schema, nested)? {
+    for (i, lt) in fitting(input, fmt, opts, schema, better)? {
         wider.columns[i] = ColumnSpec::new(
             schema.columns[i].name.clone(),
             lt.clone(),
@@ -105,17 +116,17 @@ pub fn widen(
 }
 
 /// For every column, the first of its candidates that all values fit, if there is one.
-fn fitting<const N: usize>(
+fn fitting(
     input: &Path,
     fmt: Format,
     opts: &LoadOptions<'_>,
     schema: &Schema,
-    columns: Vec<(usize, [LogicalType; N])>,
+    columns: Vec<(usize, Vec<LogicalType>)>,
 ) -> anyhow::Result<Vec<(usize, LogicalType)>> {
     if columns.is_empty() {
         return Ok(Vec::new());
     }
-    let mut fits = vec![[true; N]; columns.len()];
+    let mut fits: Vec<Vec<bool>> = columns.iter().map(|(_, c)| vec![true; c.len()]).collect();
     read_chunks(input, fmt, schema, CHUNK_ROWS, opts, &mut |chunk| {
         for ((i, candidates), fits) in columns.iter().zip(&mut fits) {
             let values: &Values = &chunk.columns[*i];
@@ -131,6 +142,76 @@ fn fitting<const N: usize>(
         Some((i, fitting.0))
     });
     Ok(first.collect())
+}
+
+/// For fractions with too many digits for the decimal `declared`, one that has room for as
+/// many as possible. A float, the type that is found for them, could round them.
+fn longest_decimal(declared: &LogicalType, found: &LogicalType) -> Option<LogicalType> {
+    use LogicalType as T;
+    let float = T::Primitive {
+        data_type: DataType::F64,
+    };
+    match (declared, found) {
+        (T::Nullable { inner: a }, b) => longest_decimal(a, b).map(nullable),
+        (a, T::Nullable { inner: b }) => longest_decimal(a, b).map(nullable),
+        (T::Decimal128 { scale, .. }, b) if *b == float => Some(T::Decimal128 {
+            precision: 38,
+            scale: *scale,
+        }),
+        (T::Decimal256 { scale, .. }, b) if *b == float => Some(T::Decimal256 {
+            precision: 76,
+            scale: *scale,
+        }),
+        _ => None,
+    }
+}
+
+/// `lt` with room for as many digits as possible in all of its decimals.
+fn with_longest_decimals(lt: &LogicalType) -> LogicalType {
+    use LogicalType as T;
+    let inside = |lt: &T| Box::new(with_longest_decimals(lt));
+    match lt {
+        T::Decimal128 { scale, .. } => T::Decimal128 {
+            precision: 38,
+            scale: *scale,
+        },
+        T::Decimal256 { scale, .. } => T::Decimal256 {
+            precision: 76,
+            scale: *scale,
+        },
+        T::Nullable { inner } => T::Nullable {
+            inner: inside(inner),
+        },
+        T::Dictionary { inner } => T::Dictionary {
+            inner: inside(inner),
+        },
+        T::List { inner } => T::List {
+            inner: inside(inner),
+        },
+        T::Map { key, value } => T::Map {
+            key: inside(key),
+            value: inside(value),
+        },
+        T::Struct { fields } => {
+            let fields = fields.iter().map(|field| {
+                let lt = with_longest_decimals(&field.logical_type);
+                let encodings = default_encodings(&lt);
+                FieldSpec::new(field.name.clone(), lt, encodings)
+            });
+            T::Struct {
+                fields: fields.collect(),
+            }
+        }
+        T::Union { variants } => {
+            let variants = variants.iter();
+            T::Union {
+                variants: variants
+                    .map(|(name, lt)| (name.clone(), with_longest_decimals(lt)))
+                    .collect(),
+            }
+        }
+        lt => lt.clone(),
+    }
 }
 
 /// Describe how `to` differs from `from`.
@@ -193,6 +274,8 @@ fn merge(declared: &LogicalType, found: &LogicalType, trust: bool) -> LogicalTyp
         (T::List { inner: a }, T::List { inner: b }) => T::List {
             inner: merged(a, b),
         },
+        // The type of objects that are all empty. They fit any map.
+        (T::Map { .. }, T::Map { value, .. }) if trust && **value == T::Utf8 => declared.clone(),
         (T::Map { key, value: a }, T::Map { value: b, .. }) => T::Map {
             key: key.clone(),
             value: merged(a, b),
@@ -221,6 +304,10 @@ fn merge(declared: &LogicalType, found: &LogicalType, trust: bool) -> LogicalTyp
             T::Struct {
                 fields: fields.collect(),
             }
+        }
+        // The type of objects that are all empty.
+        (T::Struct { .. }, T::Map { .. }) => {
+            merge(declared, &T::Struct { fields: Vec::new() }, trust)
         }
         (a, b) if holds(a, b) || (trust && !can_be_found(a) && is_flat(a)) => a.clone(),
         (_, b) => b.clone(),

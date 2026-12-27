@@ -454,7 +454,7 @@ fn parquet_files_share_a_schema() {
     let number = |data_type| LogicalType::Primitive { data_type };
     let time = |unit| LogicalType::Datetime {
         unit,
-        timezone: None,
+        timezone: Some("UTC".into()),
     };
     let text = LogicalType::Utf8;
     let date = LogicalType::Date {
@@ -530,7 +530,7 @@ fn parquet_files_share_a_schema() {
                 (&time(TimeUnit::Seconds), instant),
                 (&time(TimeUnit::Nanos), instant),
             ],
-            "Datetime<Nanos>",
+            "Datetime<Nanos,UTC>",
             [instant, instant],
         ),
     ] {
@@ -558,4 +558,23 @@ fn files_that_cannot_share_a_schema() {
     );
     let (message, success) = run(&dir, &["optimize-schema", "a.csv", "missing.csv"]);
     assert!(!success && message.contains("missing.csv"), "{message}");
+}
+
+#[test]
+fn zstd_level_must_be_1_to_22() {
+    let dir = TempDir::new().unwrap();
+    let csv = write_csv(&dir);
+    let with_level = |level: i32| {
+        let level = format!("--zstd-level={level}");
+        let mut command = protium_cmd();
+        command.arg("optimize-schema").arg(&csv).arg(level).assert()
+    };
+    for level in [-1, 0, 23, 1000] {
+        let message = predicate::str::contains(format!("{level} is not in 1..=22"));
+        with_level(level).code(2).stdout("").stderr(message);
+    }
+    for level in [1, 22] {
+        let in_schema = predicate::str::contains(format!("\"level\": {level}\n"));
+        with_level(level).success().stdout(in_schema);
+    }
 }

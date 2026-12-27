@@ -13,7 +13,7 @@ pub mod optimize_schema;
 pub mod reader;
 pub mod slice;
 pub mod split;
-#[cfg(feature = "datafusion")]
+#[cfg(feature = "sql")]
 pub mod sql;
 pub mod stats;
 pub mod stdout;

@@ -13,7 +13,7 @@
 //! | `verify` | Read a whole `.protium` file and check it |
 //! | `catalog list` | List the schemas in a catalog |
 //! | `catalog verify` | Check the schemas in a catalog |
-//! | `sql` | Run an SQL query on `.protium` files (needs the feature `datafusion`) |
+//! | `sql` | Run an SQL query on `.protium` files (needs the feature `sql`) |
 
 // Safety-first: deny panicking unwrap/expect/panic in binary code too (the
 // library is covered by the same deny in lib.rs). See lib.rs for rationale.
@@ -92,7 +92,7 @@ Examples:
   protium slice events.protium -o subset.protium --columns ts,user_id
   protium slice events.protium -o subset.protium --columns ts --catalog schemas/";
 
-#[cfg(feature = "datafusion")]
+#[cfg(feature = "sql")]
 const SQL_EXAMPLES: &str = "\
 Examples:
   protium sql \"SELECT count(*) FROM events\" events.protium
@@ -285,7 +285,7 @@ enum Commands {
     ///
     /// Files that were written with `convert --catalog` cannot be queried directly. Copy
     /// their columns with `protium slice` first.
-    #[cfg(feature = "datafusion")]
+    #[cfg(feature = "sql")]
     #[command(arg_required_else_help = true, after_long_help = SQL_EXAMPLES)]
     Sql {
         /// The query, in quotes
@@ -521,7 +521,7 @@ fn main() {
             CatalogOp::List { dir } => cli::catalog::run_list(&dir),
             CatalogOp::Verify { dir } => cli::catalog::run_verify(&dir),
         },
-        #[cfg(feature = "datafusion")]
+        #[cfg(feature = "sql")]
         Commands::Sql { query, files } => cli::sql::run(&query, &files),
     };
 

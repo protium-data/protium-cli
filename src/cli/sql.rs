@@ -18,7 +18,7 @@ use datafusion::error::DataFusionError;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionConfig;
 use protium::ProtiumError;
-use protium::sql::{ProtiumTableProvider, create_logical_plan, session_context};
+use protium_datafusion::{ProtiumTableProvider, create_logical_plan, session_context};
 use url::Url;
 
 use super::convert::Output;

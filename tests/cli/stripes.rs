@@ -210,7 +210,6 @@ fn stripe_rows_roundtrip_csv_parity() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[cfg(feature = "schema-parquet")]
 fn nullable_parquet_multistripe_roundtrip() {
     use parquet::basic::{ConvertedType, Repetition, Type as PqPhysical};
     use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};

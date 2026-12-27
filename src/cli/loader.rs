@@ -613,7 +613,6 @@ fn read_csv_chunks(
 // Parquet chunked loader
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "schema-parquet")]
 fn read_parquet_chunks(
     path: &Path,
     schema: &Schema,
@@ -1059,23 +1058,6 @@ fn decimals_as_text(
     Ok(StringColumn::from_values(texts)?)
 }
 
-// When the parquet feature is not enabled, Parquet loading is unsupported.
-// (In practice the `cli` feature always enables `schema-parquet`; this stub
-// exists solely to keep the module compilable in hypothetical partial-feature
-// builds.)
-#[cfg(not(feature = "schema-parquet"))]
-fn read_parquet_chunks(
-    path: &Path,
-    _schema: &Schema,
-    _chunk_rows: usize,
-    _on_chunk: &mut dyn FnMut(RawChunk) -> anyhow::Result<()>,
-) -> anyhow::Result<Vec<String>> {
-    anyhow::bail!(
-        "Parquet loading requires the 'schema-parquet' feature (file: '{}')",
-        path.display()
-    )
-}
-
 // ---------------------------------------------------------------------------
 // JSON chunked loader
 // ---------------------------------------------------------------------------
@@ -1185,7 +1167,6 @@ fn json_fields_left_out(
 // Avro chunked loader
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "schema-avro")]
 fn read_avro_chunks(
     path: &Path,
     schema: &Schema,
@@ -1231,23 +1212,6 @@ fn read_avro_chunks(
         None => result?,
     };
     Ok(fields_left_out(&from, schema))
-}
-
-// When the avro feature is not enabled, Avro loading is unsupported.
-// (In practice the `cli` feature always enables `schema-avro`; this stub
-// exists solely to keep the module compilable in hypothetical partial-feature
-// builds.)
-#[cfg(not(feature = "schema-avro"))]
-fn read_avro_chunks(
-    path: &Path,
-    _schema: &Schema,
-    _chunk_rows: usize,
-    _on_chunk: &mut dyn FnMut(RawChunk) -> anyhow::Result<()>,
-) -> anyhow::Result<Vec<String>> {
-    anyhow::bail!(
-        "Avro loading requires the 'schema-avro' feature (file: '{}')",
-        path.display()
-    )
 }
 
 // ---------------------------------------------------------------------------

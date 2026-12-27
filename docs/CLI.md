@@ -28,50 +28,14 @@ The tests of the project run the examples of this guide, so they show what the p
 
 ## Install
 
-<!-- For the first release with archives: delete this line, and the arrow below.
-
-Every [release](https://github.com/protium-data/protium/releases) has the program for these systems:
-
-| System | Archive |
-|---|---|
-| Linux on x86-64 | `protium-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux on ARM | `protium-aarch64-unknown-linux-gnu.tar.gz` |
-| macOS on Apple's CPUs | `protium-aarch64-apple-darwin.tar.gz` |
-| macOS on Intel's CPUs | `protium-x86_64-apple-darwin.tar.gz` |
+With all three repositories checked out as in the [README](../README.md), run
 
 ```bash
-archive=protium-x86_64-unknown-linux-gnu.tar.gz
-curl -LO https://github.com/protium-data/protium/releases/latest/download/$archive
-tar -xzf $archive
-mv ${archive%.tar.gz}/protium ~/.local/bin/     # or to another folder of your PATH
+cargo install --path . --locked
 ```
 
-The programs for x86-64 run on every CPU. Your own [build for AVX2](#faster-builds-for-x86-64) can be
-a little faster. Linux needs glibc 2.28 from 2018 or later, which Debian 10, Ubuntu 20.04 and RHEL 8
-have, but not Alpine. macOS must be 11 or later. It stops the program if a browser has downloaded
-it, because it is not registered with Apple: `xattr -d com.apple.quarantine protium` allows it.
-
-You can check a download with its checksum, and that GitHub has built it from this repository:
-
-```bash
-curl -LO https://github.com/protium-data/protium/releases/latest/download/$archive.sha256
-sha256sum -c $archive.sha256                    # on macOS: shasum -a 256 -c
-gh attestation verify $archive -R protium-data/protium
-```
-
-If you have [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), `cargo binstall protium`
-does the same as the first four commands.
-
-### From the source code
-
--->
-```bash
-cargo install protium --locked --features cli,datafusion
-```
-
-This builds the program from its source code. It needs [Rust](https://rustup.rs) 1.95 or later, and
-takes a few minutes. Without `datafusion` there is no `protium sql`, the program is much smaller,
-and Rust 1.88 is enough. In a clone of the repository, write `--path .` instead of `protium`.
+This needs [Rust](https://rustup.rs) 1.95 or later. Add `--no-default-features` to build
+without SQL. Then Rust 1.88 is enough.
 
 ### Faster builds for x86-64
 
@@ -82,11 +46,11 @@ without AVX2.
 
 ```bash
 RUSTFLAGS="-C target-feature=+avx2,+bmi1,+bmi2,+lzcnt" \
-    cargo install protium --locked --features cli,datafusion
+    cargo install --path . --locked
 ```
 
 ARM CPUs, such as Apple's, need no options. For your own programs see the
-[library guide](LIBRARY.md#faster-builds-for-x86-64).
+[library guide](https://github.com/protium-data/protium/blob/main/docs/LIBRARY.md#faster-builds-for-x86-64).
 
 ## convert
 
@@ -446,7 +410,7 @@ $ protium sql "SELECT sum(price) AS total, max(day) AS last FROM prices" prices.
   of the `T`, or `+01:00` at the end. They stay text, which SQL can still use: `at::timestamp` reads
   the form with a space. Dates that do not exist, such as `2026-02-30`, do not fit either.
 - A decimal can have as many digits as its `precision`, and as many after the point as its `scale`.
-- The description of the format has [all types](FORMAT.md#types-and-their-leaves) as they are
+- The description of the format has [all types](https://github.com/protium-data/protium/blob/main/docs/FORMAT.md#types-and-their-leaves) as they are
   written here. `encodings` needs a list for every leaf in that table: one for a `date`, two for a
   `decimal128`. A column with empty fields is a `nullable`, with a list more in front:
 

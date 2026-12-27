@@ -3,8 +3,6 @@
 //! Uses `assert_cmd` to invoke the `protium` binary and verify stdout / stderr
 //! / exit codes for SQL queries over synthetic `.protium` files.
 
-#![cfg(feature = "cli")]
-
 use std::fs;
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -557,7 +555,7 @@ fn convert_csv(dir: &TempDir, name: &str, text: &str, stripe_rows: &str) {
     convert.assert().success();
 }
 
-/// `tests/sql/session.rs` has more queries that need the session of the command.
+/// The DataFusion integration also checks these corrections against upstream queries.
 #[test]
 fn the_command_avoids_errors_of_datafusion() {
     let dir = TempDir::new().unwrap();

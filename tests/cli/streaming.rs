@@ -115,7 +115,6 @@ fn chunked_csv_equivalence_17_rows() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[cfg(feature = "schema-parquet")]
 fn chunked_parquet_equivalence_17_rows() {
     use parquet::basic::{Repetition, Type as PqPhysical};
     use parquet::data_type::{ByteArray, ByteArrayType, FloatType, Int64Type};
@@ -333,7 +332,6 @@ fn chunked_ndjson_nested_struct() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[cfg(feature = "schema-avro")]
 fn chunked_avro_streaming() {
     use apache_avro::types::Value as AV;
     use apache_avro::{Codec, Schema as AvroSchema, Writer};

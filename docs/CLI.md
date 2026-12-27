@@ -507,6 +507,10 @@ A query reads only the columns that it names, and leaves out what it does not ne
   `IN` skip stripes.
 - In the other stripes, the columns in `WHERE` are read first. Of the rest, only the parts with rows
   that match are read, in pages of 16,384 rows.
+- For `ORDER BY ts DESC LIMIT 10`, the stripes with the latest times are read first, and then only what
+  can have later ones than the ten so far. `min` and `max` with a condition do the same. If several
+  rows have the same `ts`, any of them can be in the result. Add a column to the order to always get
+  the same ones.
 
 `EXPLAIN` shows how many stripes a query reads:
 
@@ -526,7 +530,8 @@ stripes=1/3
 | `ts >= '2026-01-02' AND ts < '2026-01-03'`, and for times `ts::date = …` and `date_trunc('day', ts) = …` | `ts::date = …` and `date_trunc('day', ts) = …` if `ts` is a text |
 | `AND`, `OR` and `NOT` of these | fields of a struct, elements of a list |
 
-A query uses all CPUs. On Linux, `taskset -c 0-3 protium sql …` limits it to four.
+A query uses all CPUs, or at least 16 of them if it reads few rows and that is faster. On Linux,
+`taskset -c 0-3 protium sql …` limits it to four.
 
 ### Queries with wrong results
 

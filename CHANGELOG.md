@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 - 2026-12-28
 
 Install `protium-cli` instead of enabling the `cli` feature of the library.
 The SQL build needs Rust 1.95 and uses the 0.2.0 provider with DataFusion 56.

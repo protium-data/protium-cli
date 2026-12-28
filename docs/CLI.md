@@ -28,14 +28,19 @@ The tests of the project run the examples of this guide, so they show what the p
 
 ## Install
 
-From the root of [this repository](../README.md), run
+The package is `protium-cli` and the program is `protium`. If you installed the program
+with Protium 0.1, follow the [upgrade instructions](../README.md#upgrading-from-01) first.
+
+With [Rust](https://rustup.rs) 1.95 or later, install the program with SQL.
 
 ```bash
-cargo install --path . --locked
+cargo install --locked protium-cli
+protium --version
 ```
 
-This needs [Rust](https://rustup.rs) 1.95 or later. Add `--no-default-features` to build
-without SQL. Then Rust 1.88 is enough.
+To install without SQL, run `cargo install --locked --no-default-features protium-cli`.
+This build needs Rust 1.88 or later. To install from a checkout, run
+`cargo install --locked --path .` in the root of [this repository](../README.md).
 
 ### Faster builds for x86-64
 
@@ -46,7 +51,7 @@ without AVX2.
 
 ```bash
 RUSTFLAGS="-C target-feature=+avx2,+bmi1,+bmi2,+lzcnt" \
-    cargo install --path . --locked
+    cargo install --locked protium-cli
 ```
 
 ARM CPUs, such as Apple's, need no options. For your own programs see the

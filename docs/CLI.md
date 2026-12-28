@@ -541,19 +541,27 @@ A query uses all CPUs, or at least 16 of them if it reads few rows and that is f
 
 ### Queries with wrong results
 
-DataFusion 56 has errors. It answers some queries wrongly, without a message:
+The **0.2.0 release** can return wrong answers for the queries below. The last column
+shows how to write each query in 0.2.0. The Git build uses the same DataFusion 56
+with extra checks and corrections.
 
-| Query | What is wrong | Write instead |
-|---|---|---|
-| `FROM a \|> FULL JOIN b USING (k)`, `FROM a \|> RIGHT JOIN b USING (k)` | `k` is null in the rows that only `b` has | `SELECT * FROM a FULL JOIN b USING (k)` |
-| `round(price * 1.005, 2)`, if `price` is a decimal | `price * 1.005` is a 64-bit float, so the result can be a cent too small | `round(price * 1.005::decimal(4, 3), 2)` |
-| `(price, k) IN ((99999.99, 1), …)`, if `price` is a decimal | 99999.99 is not found | `(price, k) IN (('99999.99', 1), …)`, or `price = 99999.99 AND k = 1` |
-| `ORDER BY price RANGE 0.15 PRECEDING`, if `price` is a `decimal(4, 1)` | 0.15 is rounded to 0.2 | `ORDER BY price::decimal(5, 2) RANGE 0.15 PRECEDING` |
-| `a LEFT JOIN b USING (k) LEFT ANTI JOIN b USING (k) WHERE a.k > 1` | Rows are missing, because `b` is there twice | `… LEFT ANTI JOIN b AS c USING (k) …` |
-| `WITH RECURSIVE … UNION …`, if two columns after the first one can be null | Rows are missing | `UNION ALL`, and `SELECT DISTINCT` from the result |
-| `SELECT u.k, b.ts … GROUP BY u.k, b.ts \|> AGGREGATE … GROUP BY k, ts`, if `u` is the result of `GROUP BY k` and joined with `b` | Groups are missing | `SELECT * FROM (SELECT … GROUP BY u.k, b.ts) \|> AGGREGATE …` |
+| Query | In 0.2.0 | In the Git build | Example that works in both |
+|---|---|---|---|
+| `(price, k) IN ((99999.99, 1), …)` with a decimal price | The row can be missing | Compares decimal fields separately in `IN` and `NOT IN` | `(price, k) IN (('99999.99', 1), …)` |
+| `ORDER BY price RANGE 0.15 PRECEDING` with `decimal(4, 1)` | Rounds 0.15 to 0.2 | Keeps both decimal places | `ORDER BY price::decimal(5, 2) RANGE 0.15 PRECEDING` |
+| `a LEFT JOIN b USING (k) LEFT ANTI JOIN b USING (k) WHERE a.k > 1` | Can lose unmatched rows | Keeps the filter above the anti join | `… LEFT ANTI JOIN b AS c USING (k) …` |
+| `SELECT u.k, b.ts … GROUP BY u.k, b.ts \|> AGGREGATE … GROUP BY k, ts` after joining grouped rows with `b` | Can lose groups | Keeps both keys | `SELECT * FROM (SELECT … GROUP BY u.k, b.ts) \|> AGGREGATE …` |
+| `FROM a \|> FULL JOIN b USING (k)` or the same with `RIGHT JOIN` | `k` is null for rows from `b` alone | Reports an error for `USING` and `NATURAL` | `SELECT * FROM a FULL JOIN b USING (k)` |
+| `round(price * 1.005, 2)` with a decimal price | The result can be a cent too small | Requires a cast to choose the arithmetic | `round(price * 1.005::decimal(4, 3), 2)` |
+| `WITH RECURSIVE … UNION …` when two columns after the first can be null | Can lose rows | Reports an error if it finds a null in those columns | For a recursion that stops on its own, use `UNION ALL` and apply `SELECT DISTINCT` to the result |
 
-DataFusion has [a list of further ones](https://github.com/apache/datafusion/issues/28354).
+Use `round(price::double * 1.005, 2)` if you want floating point arithmetic.
+For recursive queries, the working table can mark even a constant as nullable.
+When several keys after the first can be null, a single null in one of them is
+enough to stop the query. Check that the recursion ends without removing duplicates
+before switching to `UNION ALL`. An outer `DISTINCT` cannot stop a cycle.
+
+See also the [list of other DataFusion errors](https://github.com/apache/datafusion/issues/28354).
 
 ## stats
 

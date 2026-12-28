@@ -608,10 +608,9 @@ fn sets_have_one_nan_and_a_null_can_be_any_value() {
     }
 }
 
-/// The guide has a table of queries with wrong results, and of what to write instead. Queries
-/// that a new version of DataFusion answers right must leave the guide.
+/// Check both the original queries and the alternatives in the guide against real files.
 #[test]
-fn queries_of_the_guide_are_still_wrong() {
+fn queries_in_the_guide_give_the_right_result_or_an_error() {
     let dir = TempDir::new().unwrap();
     let prices = "k,price
 1,1234567.89
@@ -635,22 +634,8 @@ fn queries_of_the_guide_are_still_wrong() {
     let anti = "SELECT count(*) FROM a LEFT JOIN b USING (k) LEFT ANTI JOIN";
     let recursive = "WITH RECURSIVE t(a, b, c) AS
         (VALUES (1, NULL, 2), (1, 2, NULL), (1, 5, 6), (1, 7, 8)), r AS (SELECT * FROM t";
-    for (wrong, instead, right) in [
-        (
-            "FROM a |> FULL JOIN b USING (k) |> AGGREGATE count(k) AS n",
-            "SELECT count(k) FROM a FULL JOIN b USING (k)",
-            "6",
-        ),
-        (
-            "FROM a |> WHERE k = 1 |> RIGHT JOIN b USING (k) |> AGGREGATE count(k) AS n",
-            "SELECT count(k) FROM (SELECT * FROM a WHERE k = 1) RIGHT JOIN b USING (k)",
-            "3",
-        ),
-        (
-            "SELECT max(round(price::decimal(12, 2) * 0.5, 2)) FROM a",
-            "SELECT max(round(price::decimal(12, 2) * 0.5::decimal(2, 1), 2)) FROM a",
-            "617283.95",
-        ),
+    let files = ["a.protium", "b.protium"];
+    for (query, alternative, expected) in [
         (
             &format!("{listed} IN ((1234567.89, 1), (1.10, 2))"),
             &format!("{listed} IN (('1234567.89', 1), ('1.10', 2))"),
@@ -672,22 +657,51 @@ fn queries_of_the_guide_are_still_wrong() {
             "1",
         ),
         (
-            &format!("{recursive} UNION SELECT * FROM r) SELECT count(*) FROM r"),
-            &format!(
-                "{recursive} UNION ALL SELECT * FROM r WHERE false)
-                    SELECT count(*) FROM (SELECT DISTINCT * FROM r)"
-            ),
-            "4",
-        ),
-        (
             &format!("{grouped} {count}"),
             &format!("SELECT * FROM ({grouped}) {count}"),
             "3",
         ),
     ] {
-        let answer = |query: &str| number_from(&dir, query, &["a.protium", "b.protium"]);
-        assert_eq!(answer(instead), right, "{instead}");
-        assert_ne!(answer(wrong), right, "remove it from docs/CLI.md: {wrong}");
+        for sql in [query, alternative] {
+            assert_eq!(number_from(&dir, sql, &files), expected, "{sql}");
+        }
+    }
+    for (query, alternative, expected, advice) in [
+        (
+            "FROM a |> FULL JOIN b USING (k) |> AGGREGATE count(k) AS n",
+            "SELECT count(k) FROM a FULL JOIN b USING (k)",
+            "6",
+            "USING",
+        ),
+        (
+            "FROM a |> WHERE k = 1 |> RIGHT JOIN b USING (k) |> AGGREGATE count(k) AS n",
+            "SELECT count(k) FROM (SELECT * FROM a WHERE k = 1) RIGHT JOIN b USING (k)",
+            "3",
+            "USING",
+        ),
+        (
+            "SELECT max(round(price::decimal(12, 2) * 0.5, 2)) FROM a",
+            "SELECT max(round(price::decimal(12, 2) * 0.5::decimal(2, 1), 2)) FROM a",
+            "617283.95",
+            "DECIMAL",
+        ),
+        (
+            &format!("{recursive} UNION SELECT * FROM r) SELECT count(*) FROM r"),
+            &format!(
+                "{recursive} UNION ALL SELECT * FROM r WHERE false)
+                        SELECT count(*) FROM (SELECT DISTINCT * FROM r)"
+            ),
+            "4",
+            "UNION ALL",
+        ),
+    ] {
+        assert_eq!(
+            number_from(&dir, alternative, &files),
+            expected,
+            "{alternative}"
+        );
+        let error = error_from(&dir, query, &files);
+        assert!(error.contains(advice), "{query}: {error}");
     }
 }
 

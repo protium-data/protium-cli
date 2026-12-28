@@ -3,7 +3,7 @@
 
 Prints the tables "SQL queries" and "Memory and size by rows per stripe" of
 the Protium performance report. Times are those of whole commands, with starting the program;
-queries are run 10 times and the median counts.
+each query runs 10 times. Check the results before printing the median.
 
 Usage:
   python3 scripts/clickbench.py <hits_1.parquet>
@@ -11,6 +11,7 @@ Usage:
 Requires: cargo build --release --locked (or PROTIUM_BIN).
 Needs no Python packages, 400 MB of disk space for a while, and runs on Linux and macOS.
 """
+from collections import Counter
 import os
 import re
 import statistics
@@ -58,6 +59,78 @@ def sql(query, path):
     return run("sql", query, f"hits={path}")
 
 
+def table(text):
+    # The ClickBench fixture contains numbers and binary values. Arrow prints
+    # the latter in hex, so a cell cannot contain a separator or newline.
+    header, *rows = [tuple(cell.strip() for cell in line[1:-1].split("|"))
+                     for line in text.splitlines() if line.startswith("|")]
+    return header, rows
+
+
+def check_results(query, outputs, reference):
+    def mismatch():
+        sys.exit(f"ClickBench result mismatch for {query}")
+
+    if " LIMIT " not in query:
+        if not outputs[0].strip() or any(text != outputs[0] for text in outputs):
+            mismatch()
+        return
+
+    # LIMIT can choose any rows, including different rows tied at the cutoff.
+    # Check membership and multiplicity against the default layout outside the timer.
+    limit = int(query.rsplit(" ", 1)[1])
+    samples = [table(text) for text in outputs]
+    header = samples[0][0]
+    if any(fields != header or len(rows) != limit for fields, rows in samples):
+        mismatch()
+
+    if "GROUP BY" in query:
+        source = query.split(" ORDER BY ")[0]
+        score = "c"
+    else:
+        column = header.index("WatchID")
+        ids = {int(row[column]) for _, rows in samples for row in rows}
+        projection = query.split(" LIMIT ")[0].split(" ORDER BY ")[0]
+        source = f"{projection} WHERE WatchID IN ({', '.join(map(str, sorted(ids)))})"
+        score = "EventTime" if "ORDER BY" in query else None
+
+    fields, valid = table(sql(source, reference)[2])
+    if fields != header:
+        mismatch()
+    available = Counter(valid)
+    for _, rows in samples:
+        if not Counter(rows) <= available:
+            mismatch()
+
+    if score is not None:
+        # Compare the ordered scores, not the identities of equal-scoring rows.
+        if score == "EventTime":
+            fields, valid = table(sql(
+                f"SELECT EventTime FROM hits ORDER BY EventTime DESC LIMIT {limit}", reference
+            )[2])
+        index = fields.index(score)
+        expected = sorted((int(row[index]) for row in valid), reverse=True)[:limit]
+        column = header.index(score)
+        for _, rows in samples:
+            if [int(row[column]) for row in rows] != expected:
+                mismatch()
+
+
+def query_times(query, paths):
+    outputs = []
+    cells = []
+    for path in paths:
+        outputs.append(sql(query, path)[2])
+        times = []
+        for _ in range(RUNS):
+            seconds, _, text = sql(query, path)
+            times.append(seconds)
+            outputs.append(text)
+        cells.append(statistics.median(times))
+    check_results(query, outputs, paths[0])
+    return cells
+
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
@@ -75,8 +148,8 @@ def main():
                   flush=True)
             paths.append(path)
 
-        # Some row in the middle of the table.
-        text = sql("SELECT WatchID FROM hits LIMIT 1 OFFSET 500000", paths[0])[2]
+        # Without an order, parallel scans choose a different lookup key on each run.
+        text = sql("SELECT WatchID FROM hits ORDER BY WatchID LIMIT 1 OFFSET 500000", paths[0])[2]
         one = re.search(r"\| *(-?\d+) *\|", text).group(1)
 
         print("\nMilliseconds, median of", RUNS, "runs:\n")
@@ -84,10 +157,7 @@ def main():
         print("|---|---:|---:|---:|")
         for query in QUERIES:
             query = query.format(one=one)
-            cells = []
-            for path in paths[:3]:
-                sql(query, path)
-                cells.append(statistics.median(sql(query, path)[0] for _ in range(RUNS)))
+            cells = query_times(query, paths[:3])
             print(f"| `{query}` | " + " | ".join(f"{s * 1000:.0f}" for s in cells) + " |",
                   flush=True)
 

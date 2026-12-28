@@ -52,7 +52,9 @@ the Protium file grows by more than 1%. Repeat measurements before drawing concl
 The Command benchmarks workflow compares a reference commit with the current branch.
 For ClickBench, run `python3 scripts/clickbench.py hits_1.parquet` with the million-row
 [fixture](https://github.com/protium-data/protium/blob/main/scripts/README.md#fetch-fixturessh).
-Set `PROTIUM_BIN` to choose another program.
+Set `PROTIUM_BIN` to choose another program. Before printing each timing, the script
+checks the answers across all runs and stripe sizes. For `LIMIT`, it checks that the
+rows exist and that ordered scores agree, allowing different rows for tied scores.
 
 ## Make a release
 

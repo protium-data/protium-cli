@@ -1,4 +1,4 @@
-# Protium CLI
+# <img src="https://raw.githubusercontent.com/protium-data/protium/main/website/github-avatar.svg" width="36" height="36" align="top" alt="">&nbsp;Protium CLI
 
 The `protium` program converts, queries and checks columnar files. See the
 [command line guide](docs/CLI.md) for all commands and examples.

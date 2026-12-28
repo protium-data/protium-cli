@@ -43,6 +43,8 @@ jobs:
         event:
           - ${{ github.event_name }}
         exclude:
+          - runner: macos-15
+            event: pull_request
           - runner: macos-15-intel
             event: pull_request
           - runner: macos-15-intel

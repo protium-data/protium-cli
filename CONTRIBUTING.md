@@ -22,10 +22,34 @@ Keep the program name `protium`. Check the build without SQL as well as the defa
 The examples and options in the [command line guide](docs/CLI.md) are tested against the program.
 
 Build with `cargo build --release --locked` and run `scripts/smoke-test.sh target/release/protium`.
-On Linux, `python3 scripts/refactor_baseline.py --runs 5 > before.json` measures imports,
-a change of column type and SQL on both tables in `data/`. Rebuild after your change
-and run the same command with `--compare before.json` and a new output file. A difference
-in the files, schema hashes or query results makes the command fail.
+
+## Measuring commands
+
+Use Linux or macOS with Python 3.12 or later. Compare release programs on the same machine
+with the same compiler, build flags and CPU set. Run from this directory.
+
+```bash
+python3 scripts/test_baseline.py
+python3 scripts/refactor_baseline.py --program path/to/old/protium > before.json
+python3 scripts/refactor_baseline.py --compare before.json > after.json
+```
+
+The runner uses both tables in `data/`. It warms up each command once, then reports medians
+of five runs including process startup. Change the count with `--runs`. The report covers
+Parquet, CSV and JSON import and export, a typed conversion, verification and SQL.
+Avro uses the Speed column because some other names are invalid in Avro. Container markers
+are random, so the script checks the decoded values after every Avro export.
+
+Different query results, schema hashes, values or file hashes fail the comparison.
+With `--allow-version-change`, two different writer versions can produce different
+Protium bytes. The script still checks decoded results and compares file hashes for
+the same writer. It warns when CPU time or peak memory increases by more than 5% or
+the Protium file grows by more than 1%. Repeat measurements before drawing conclusions.
+
+The Command benchmarks workflow compares a reference commit with the current branch.
+For ClickBench, run `python3 scripts/clickbench.py hits_1.parquet` with the million-row
+[fixture](https://github.com/protium-data/protium/blob/main/scripts/README.md#fetch-fixturessh).
+Set `PROTIUM_BIN` to choose another program.
 
 ## Make a release
 

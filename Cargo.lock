@@ -2476,7 +2476,7 @@ dependencies = [
 [[package]]
 name = "protium-datafusion"
 version = "0.2.0"
-source = "git+https://github.com/protium-data/protium-datafusion.git?rev=1f1f81dc5835ab854e95c8f5250ea5a0110240b5#1f1f81dc5835ab854e95c8f5250ea5a0110240b5"
+source = "git+https://github.com/protium-data/protium-datafusion.git?rev=7e5f7357cf9cf370a6037a629d82413173cf25ab#7e5f7357cf9cf370a6037a629d82413173cf25ab"
 dependencies = [
  "arrow",
  "arrow-cast",

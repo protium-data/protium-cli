@@ -21,7 +21,7 @@ sql = ["dep:protium-datafusion", "dep:datafusion", "dep:tokio", "dep:url"]
 
 [dependencies]
 protium = { git = "https://github.com/protium-data/protium.git", rev = "ff1ac88dbc06c3cadc870bad1d1c0a8cd796ae48", version = "0.2.0", features = ["schema-avro", "schema-csv", "schema-json", "schema-parquet", "schema-asn1"] }
-protium-datafusion = { git = "https://github.com/protium-data/protium-datafusion.git", rev = "1f1f81dc5835ab854e95c8f5250ea5a0110240b5", version = "0.2.0", optional = true }
+protium-datafusion = { git = "https://github.com/protium-data/protium-datafusion.git", rev = "7e5f7357cf9cf370a6037a629d82413173cf25ab", version = "0.2.0", optional = true }
 anyhow = "1"
 apache-avro = { version = "0.21", default-features = false }
 blake3 = "1"

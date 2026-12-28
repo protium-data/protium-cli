@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+The SQL command uses the updated DataFusion provider. See the [query guide](docs/CLI.md#queries-with-wrong-results)
+for decimal comparisons, windows, joins, grouping and the queries that now report an error.
+
 ## 0.2.0 - 2026-12-28
 
 Install `protium-cli` instead of enabling the `cli` feature of the library.

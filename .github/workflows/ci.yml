@@ -25,6 +25,8 @@ jobs:
         with:
           components: clippy, rustfmt
       - run: |
+          # An unqualified package name is ambiguous if two revisions are in use.
+          cargo tree --locked --all-features --invert protium
           cargo fmt --check
           cargo clippy --locked --all-targets --all-features -- -D warnings
           cargo build --locked --no-default-features

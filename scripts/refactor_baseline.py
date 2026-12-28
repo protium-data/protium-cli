@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the outputs and costs of two builds on the measurement tables."""
+"""Compare correctness, time and memory on the DTU and UCC measurement tables."""
 
 import argparse
 import hashlib
@@ -19,33 +19,54 @@ def digest(path):
 
 def measure(program, source, work, runs):
     checks = {"input": digest(source)}
+    files = {}
     times = {}
 
-    def sample(name, *args, output=None):
+    def sample(name, *args, output=None, check=None):
         def once():
             if output is not None:
                 output.unlink(missing_ok=True)
             text, cost = run(program, *args)
-            if output is not None:
+            # Output checks and preparation are outside the timed command.
+            if check is not None:
+                value = check(output)
+            elif output is not None:
                 value = digest(output)
             else:
-                value = text.strip()
-            if checks.setdefault(name, value) != value:
+                value = text.strip().replace(str(work), "<work>")
+            group = files if output and output.suffix == ".protium" else checks
+            if group.setdefault(name, value) != value:
                 sys.exit(f"{source.name}: inconsistent output for {name}")
             return cost
 
-        once()  # Warm up the file cache.
+        once()
         costs = [once() for _ in range(runs)]
         times[name] = {key: statistics.median(c[key] for c in costs) for key in costs[0]}
 
+    def values(path):
+        exported = work / "values.json"
+        exported.unlink(missing_ok=True)
+        run(program, "convert", path, "-o", exported)
+        return digest(exported)
+
+    def describe(name, path):
+        stats = json.loads(run(program, "stats", path, "--json")[0])
+        checks[name] = {
+            "rows": stats["rows"],
+            "columns": [[c["name"], c["type"], c["rows_non_null"]] for c in stats["columns"]],
+            "values": values(path),
+        }
+        return stats
+
     table = work / "table.protium"
     sample("parquet", "convert", source, "-o", table, output=table)
-    checks["bytes"] = table.stat().st_size
-    run(program, "verify", table)
+    stats = describe("parquet", table)
+    sample("verify", "verify", table)
     catalog = work / "catalog"
     run(program, "convert", source, "-o", work / "external.protium", "--catalog", catalog)
     checks["schema"] = run(program, "catalog", "list", catalog)[0].strip()
-    # Change one column of each table from i64 to f64. The values fit exactly.
+
+    # Each table has an integer column that fits exactly in double precision.
     schema = json.loads(run(program, "infer-schema", source)[0])
     name = "Speed" if source.stem == "ucc-4g" else "#Sat"
     column = next(c for c in schema["columns"] if c["name"] == name)
@@ -57,18 +78,72 @@ def measure(program, source, work, runs):
     sample("typed", "convert", source, "--strict-schema", "--schema", target,
            "-o", converted, output=converted)
     run(program, "verify", converted)
+    describe("typed", converted)
 
-    for extension in ("csv", "json"):
+    for extension in ("csv", "json", "parquet"):
         exported = work / f"table.{extension}"
-        run(program, "convert", table, "-o", exported)
-        checks[f"export_{extension}"] = digest(exported)
+        sample(f"export_{extension}", "convert", table, "-o", exported, output=exported)
         out = work / f"{extension}.protium"
-        sample(extension, "convert", exported, "-o", out, output=out)
+        if extension == "parquet":
+            run(program, "convert", exported, "-o", out)
+            key = "parquet_roundtrip"
+        else:
+            key = extension
+            sample(key, "convert", exported, "-o", out, output=out)
         run(program, "verify", out)
+        describe(key, out)
 
+    # Some original column names are illegal in Avro. Container sync markers
+    # are random, so compare decoded values on every export.
+    speed = work / "speed.protium"
+    run(program, "slice", table, "--columns", "Speed", "-o", speed)
+    expected = values(speed)
+    avro = work / "speed.avro"
+    imported = work / "avro.protium"
+
+    def check_avro(path):
+        imported.unlink(missing_ok=True)
+        run(program, "convert", path, "-o", imported)
+        if values(imported) != expected:
+            sys.exit(f"{source.name}: Speed changed during the Avro round trip")
+        return expected
+
+    sample("export_avro", "convert", speed, "-o", avro, output=avro, check=check_avro)
+    sample("avro", "convert", avro, "-o", imported, output=imported)
+    run(program, "verify", imported)
+    describe("avro", imported)
     query = 'SELECT count(*) AS n FROM measurements WHERE "Speed" > 1'
     sample("sql", "sql", query, f"measurements={table}")
-    return {"checks": checks, "median": times}
+    return {"writer": stats["written_by"], "bytes": table.stat().st_size,
+            "checks": checks, "files": files, "median": times}
+
+
+def compare(name, before, after, *, allow_version_change=False):
+    """Stop for incorrect results, warn for increases in resource use."""
+    warnings = []
+
+    def require_equal(key, old, new):
+        if old != new:
+            sys.exit(f"{name}: {key} changed from {old} to {new}")
+
+    def alert(key, old, new, percent):
+        if new * 100 > old * (100 + percent):
+            warnings.append(f"{name}: {key} increased from {old:g} to {new:g} (limit {percent}%)")
+
+    require_equal("checks", sorted(before["checks"]), sorted(after["checks"]))
+    require_equal("files", sorted(before["files"]), sorted(after["files"]))
+    for key in sorted(before["checks"]):
+        require_equal(key, before["checks"].get(key), after["checks"].get(key))
+    if not allow_version_change or before["writer"] == after["writer"]:
+        require_equal("writer", before["writer"], after["writer"])
+        for key in sorted(before["files"]):
+            require_equal(key, before["files"].get(key), after["files"].get(key))
+    alert("file bytes", before["bytes"], after["bytes"], 1)
+    require_equal("commands", sorted(before["median"]), sorted(after["median"]))
+    for command, costs in before["median"].items():
+        for key in ("cpu_ms", "peak_bytes"):
+            alert(f"{command} {key}", costs[key], after["median"][command][key], 5)
+    return warnings
 
 
 def main():
@@ -76,6 +151,8 @@ def main():
     parser.add_argument("--program", type=Path, default=Path("target/release/protium"))
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--compare", type=Path, help="check outputs against an earlier report")
+    parser.add_argument("--allow-version-change", action="store_true",
+                        help="compare decoded results across different writer versions")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
@@ -86,11 +163,9 @@ def main():
             table = measure(args.program.resolve(), Path(f"data/{name}.parquet"), Path(work), args.runs)
         report["tables"][name] = table
         if earlier is not None:
-            old = earlier["tables"][name]["checks"]
-            new = table["checks"]
-            for key in old.keys() | new.keys():
-                if old.get(key) != new.get(key):
-                    sys.exit(f"{name}: {key} changed from {old.get(key)} to {new.get(key)}")
+            for warning in compare(name, earlier["tables"][name], table,
+                                   allow_version_change=args.allow_version_change):
+                print("Warning:", warning, file=sys.stderr)
     print(json.dumps(report, indent=2, sort_keys=True))
 
 

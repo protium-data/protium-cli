@@ -1,0 +1,53 @@
+name: Command benchmarks
+
+on:
+  schedule:
+    - cron: "15 5 * * 2"
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: CLI revision to compare with this build
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          # The first standalone CLI. Measure both revisions on this runner.
+          ref: ${{ inputs.baseline || '66963d4b3f24959a87db0b68bd0417916b5e8da6' }}
+          path: reference
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build both programs
+        run: |
+          cargo build --locked --release --manifest-path reference/Cargo.toml --target-dir target
+          cp target/release/protium target/before
+          cargo build --locked --release
+          git rev-parse HEAD > revisions.txt
+          git -C reference rev-parse HEAD >> revisions.txt
+          rustc -Vv >> revisions.txt
+          lscpu >> revisions.txt
+      - name: Check results and report costs
+        run: |
+          python3 scripts/refactor_baseline.py --program target/before > before.json
+          python3 scripts/refactor_baseline.py --compare before.json --allow-version-change \
+            > after.json 2> comparison.txt || { cat comparison.txt; exit 1; }
+          cat comparison.txt
+          cat comparison.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: command-benchmarks
+          path: |
+            revisions.txt
+            before.json
+            after.json
+            comparison.txt

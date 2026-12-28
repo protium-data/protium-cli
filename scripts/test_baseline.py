@@ -3,11 +3,14 @@
 import copy
 from contextlib import redirect_stdout
 import io
+import json
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
 import clickbench
+import refactor_baseline as baseline
 from refactor_baseline import compare
 
 
@@ -57,6 +60,42 @@ class Comparison(unittest.TestCase):
         del self.after["median"]["verify"]
         with self.assertRaisesRegex(SystemExit, "verify"):
             compare("table", self.before, self.after)
+
+    def test_summary_includes_median_changes_and_warnings(self):
+        self.before["median"]["verify"]["wall_ms"] = 0
+        self.after["median"]["verify"].update(wall_ms=1, cpu_ms=106, peak_bytes=95)
+        self.after["bytes"] = 101
+        before = {"runs": 5, "tables": {"table": self.before}}
+        after = {"runs": 5, "tables": {"table": self.after}}
+        warnings = compare("table", self.before, self.after)
+        result = baseline.summary(before, after, warnings)
+        for text in ("table", "verify", "+6.0%", "-5.0%", "+1.0%", "n/a", warnings[0]):
+            self.assertIn(text, result)
+
+    def test_measurements_keep_each_sample_and_exclude_warmup(self):
+        def sample():
+            ms = next(times)
+            return {"wall_ms": ms, "cpu_ms": ms * 2, "peak_bytes": 100}
+
+        times = iter([1000, 5, 1, 2])
+        samples, median = baseline.measure_runs(sample, 3)
+        self.assertEqual([cost["wall_ms"] for cost in samples], [5, 1, 2])
+        self.assertEqual(median, {"wall_ms": 2, "cpu_ms": 4, "peak_bytes": 100})
+
+    def test_comparison_requires_matching_runs_and_tables(self):
+        with tempfile.TemporaryDirectory() as work:
+            earlier = Path(work) / "before.json"
+            for runs, tables, message in [(7, ["dtu-4g", "ucc-4g"], "runs"),
+                                          (5, ["dtu-4g"], "tables")]:
+                earlier.write_text(json.dumps({"runs": runs, "tables": dict.fromkeys(tables)}))
+                with (
+                    self.subTest(message=message),
+                    patch("sys.argv", ["baseline", "--program", __file__, "--compare", str(earlier)]),
+                    patch.object(baseline, "measure") as measure,
+                    self.assertRaisesRegex(SystemExit, message),
+                ):
+                    baseline.main()
+                measure.assert_not_called()
 
 
 class ClickBench(unittest.TestCase):

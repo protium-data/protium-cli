@@ -23,8 +23,8 @@ The examples and options in the [command line guide](docs/CLI.md) are tested aga
 
 Build with `cargo build --release --locked` and run `scripts/smoke-test.sh target/release/protium`.
 
-Pull requests and manual CI runs test on Linux and Apple Silicon.
-Pushes to main run on Linux.
+Pull requests and pushes to main run on Linux.
+Start CI manually to test on both Linux and Apple Silicon.
 
 ## Measuring commands
 
@@ -56,7 +56,8 @@ Set `PROTIUM_BIN` to choose another program.
 
 ## Make a release
 
-Update the version in Cargo.toml, Cargo.lock and the changelog together. Run the Release
-workflow manually to check both Linux archives and the Apple Silicon archive.
+Update the version in Cargo.toml, Cargo.lock and the changelog together. Pull requests that
+change the packaging workflow or scripts test both Linux archives. Run the Release workflow
+manually to check those archives and the Apple Silicon archive.
 A matching tag such as `v0.2.0` also builds and tests the Intel Mac archive and makes
 a draft release. Check its notes, archives and checksums before publishing it.

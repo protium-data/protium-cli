@@ -3,6 +3,25 @@
 The `protium` program converts, queries and checks columnar files. See the
 [command line guide](docs/CLI.md) for all commands and examples.
 
+## Install
+
+With Rust 1.95 or later, install the CLI from crates.io. If you have the 0.1 program,
+read the [upgrade instructions](#upgrading-from-01) first.
+
+```bash
+cargo install --locked protium-cli
+protium --version
+```
+
+For Rust 1.88 or later, add `--no-default-features` to install without SQL.
+
+### Upgrading from 0.1
+
+Run `cargo install --list` to see which package installed the `protium` program.
+If it lists the program under `protium v0.1.0`, run `cargo uninstall protium` and
+then install `protium-cli` as shown above. Your data files stay in place. If another
+package owns the program, check its origin before replacing it.
+
 ## Build
 
 Cargo fetches fixed revisions of [Protium](https://github.com/protium-data/protium)

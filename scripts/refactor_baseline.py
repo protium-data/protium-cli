@@ -17,9 +17,18 @@ def digest(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def measure_runs(once, runs):
+    """Check a warmup, then keep the measurements behind each median."""
+    once()
+    samples = [once() for _ in range(runs)]
+    median = {key: statistics.median(cost[key] for cost in samples) for key in samples[0]}
+    return samples, median
+
+
 def measure(program, source, work, runs):
     checks = {"input": digest(source)}
     files = {}
+    samples = {}
     times = {}
 
     def sample(name, *args, output=None, check=None):
@@ -39,9 +48,7 @@ def measure(program, source, work, runs):
                 sys.exit(f"{source.name}: inconsistent output for {name}")
             return cost
 
-        once()
-        costs = [once() for _ in range(runs)]
-        times[name] = {key: statistics.median(c[key] for c in costs) for key in costs[0]}
+        samples[name], times[name] = measure_runs(once, runs)
 
     def values(path):
         exported = work / "values.json"
@@ -115,7 +122,7 @@ def measure(program, source, work, runs):
     query = 'SELECT count(*) AS n FROM measurements WHERE "Speed" > 1'
     sample("sql", "sql", query, f"measurements={table}")
     return {"writer": stats["written_by"], "bytes": table.stat().st_size,
-            "checks": checks, "files": files, "median": times}
+            "checks": checks, "files": files, "median": times, "samples": samples}
 
 
 def compare(name, before, after, *, allow_version_change=False):
@@ -146,26 +153,70 @@ def compare(name, before, after, *, allow_version_change=False):
     return warnings
 
 
+def summary(before, after, warnings):
+    """Show both medians so that the reader can judge changes in short commands."""
+    def change(old, new, unit=1, digits=2):
+        delta = f"{(new / old - 1) * 100:+.1f}%" if old else "n/a"
+        return f"{old / unit:,.{digits}f} → {new / unit:,.{digits}f} ({delta})"
+
+    lines = [
+        "## Command benchmarks", "",
+        f"Result checks passed. Each entry compares the reference with the current build "
+        f"using the median of {after['runs']} runs after one warmup.", "",
+    ]
+    if warnings:
+        lines.extend(f"- {warning}" for warning in warnings)
+        lines.append("")
+    for name, table in after["tables"].items():
+        old = before["tables"][name]
+        lines.extend([
+            f"### {name}", "",
+            f"The file size in bytes changed from {change(old['bytes'], table['bytes'], digits=0)}.", "",
+            "| Command | Wall time (ms) | CPU time (ms) | Peak memory (MiB) |",
+            "|---|---:|---:|---:|",
+        ])
+        for command, costs in table["median"].items():
+            earlier = old["median"][command]
+            cells = [change(earlier[key], costs[key]) for key in ("wall_ms", "cpu_ms")]
+            cells.append(change(earlier["peak_bytes"], costs["peak_bytes"], 1024 ** 2))
+            lines.append(f"| `{command}` | " + " | ".join(cells) + " |")
+        lines.append("")
+    return "\n".join(lines)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--program", type=Path, default=Path("target/release/protium"))
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--compare", type=Path, help="check outputs against an earlier report")
+    parser.add_argument("--summary", type=Path, help="write the comparison as Markdown")
     parser.add_argument("--allow-version-change", action="store_true",
                         help="compare decoded results across different writer versions")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
+    if args.summary and not args.compare:
+        parser.error("--summary requires --compare")
+    names = ("dtu-4g", "ucc-4g")
     earlier = json.loads(args.compare.read_text()) if args.compare else None
+    if earlier is not None:
+        if earlier["runs"] != args.runs:
+            sys.exit(f"Match the reference with --runs {earlier['runs']}")
+        if sorted(earlier["tables"]) != sorted(names):
+            sys.exit("The reference and this build must measure the same tables")
+    warnings = []
     report = {"runs": args.runs, "program": digest(args.program), "tables": {}}
-    for name in ("dtu-4g", "ucc-4g"):
+    for name in names:
         with tempfile.TemporaryDirectory() as work:
             table = measure(args.program.resolve(), Path(f"data/{name}.parquet"), Path(work), args.runs)
         report["tables"][name] = table
         if earlier is not None:
-            for warning in compare(name, earlier["tables"][name], table,
-                                   allow_version_change=args.allow_version_change):
-                print("Warning:", warning, file=sys.stderr)
+            warnings.extend(compare(name, earlier["tables"][name], table,
+                                    allow_version_change=args.allow_version_change))
+    for warning in warnings:
+        print("Warning:", warning, file=sys.stderr)
+    if args.summary:
+        args.summary.write_text(summary(earlier, report, warnings), encoding="utf-8")
     print(json.dumps(report, indent=2, sort_keys=True))
 
 

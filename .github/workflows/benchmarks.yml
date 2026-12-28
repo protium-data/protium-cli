@@ -21,8 +21,8 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          # The first standalone CLI. Measure both revisions on this runner.
-          ref: ${{ inputs.baseline || '66963d4b3f24959a87db0b68bd0417916b5e8da6' }}
+          # Build v0.2.0 and the current revision on the same runner.
+          ref: ${{ inputs.baseline || '43bd285bd373e927582dc56edf886bb09dc4d014' }}
           path: reference
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -33,15 +33,16 @@ jobs:
           cargo build --locked --release
           git rev-parse HEAD > revisions.txt
           git -C reference rev-parse HEAD >> revisions.txt
+          python3 --version >> revisions.txt
           rustc -Vv >> revisions.txt
           lscpu >> revisions.txt
       - name: Check results and report costs
         run: |
           python3 scripts/refactor_baseline.py --program target/before > before.json
           python3 scripts/refactor_baseline.py --compare before.json --allow-version-change \
-            > after.json 2> comparison.txt || { cat comparison.txt; exit 1; }
+            --summary comparison.md > after.json 2> comparison.txt || { cat comparison.txt; exit 1; }
           cat comparison.txt
-          cat comparison.txt >> "$GITHUB_STEP_SUMMARY"
+          cat comparison.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -51,3 +52,4 @@ jobs:
             before.json
             after.json
             comparison.txt
+            comparison.md

@@ -34,11 +34,13 @@ with the same compiler, build flags and CPU set. Run from this directory.
 ```bash
 python3 scripts/test_baseline.py
 python3 scripts/refactor_baseline.py --program path/to/old/protium > before.json
-python3 scripts/refactor_baseline.py --compare before.json > after.json
+python3 scripts/refactor_baseline.py --compare before.json --summary comparison.md > after.json
 ```
 
 The runner uses both tables in `data/`. It warms up each command once, then reports medians
-of five runs including process startup. Change the count with `--runs`. The report covers
+of five runs including process startup. Set the same `--runs` for both programs.
+The JSON includes each timed sample. The optional Markdown summary shows both medians
+and their percentage change. The report covers
 Parquet, CSV and JSON import and export, a typed conversion, verification and SQL.
 Avro uses the Speed column because some other names are invalid in Avro. Container markers
 are random, so the script checks the decoded values after every Avro export.
@@ -49,7 +51,11 @@ Protium bytes. The script still checks decoded results and compares file hashes 
 the same writer. It warns when CPU time or peak memory increases by more than 5% or
 the Protium file grows by more than 1%. Repeat measurements before drawing conclusions.
 
-The Command benchmarks workflow compares a reference commit with the current branch.
+The weekly Command benchmarks workflow builds the CLI at `v0.2.0` and the current
+branch on the same Linux runner. You can choose another reference when starting the
+workflow manually. The job summary shows the comparison. Download `command-benchmarks`
+for the samples, both revisions and the machine and compiler details.
+
 For ClickBench, run `python3 scripts/clickbench.py hits_1.parquet` with the million-row
 [fixture](https://github.com/protium-data/protium/blob/main/scripts/README.md#fetch-fixturessh).
 Set `PROTIUM_BIN` to choose another program. Before printing each timing, the script

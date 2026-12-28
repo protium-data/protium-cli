@@ -4,11 +4,16 @@ Follow the [Protium coding style](https://github.com/protium-data/protium/blob/m
 Run these checks before a change is ready for review.
 
 ```bash
+cargo tree --locked --all-features --invert protium
 cargo fmt --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo build --locked --no-default-features
 cargo test --locked --all-features
 ```
+
+If the tree command reports an ambiguous package, check the source and revision of
+`protium` in the CLI and the provider. Both must use the same copy. Check the test
+dependencies too.
 
 For a bug fix, first add a test that shows the wrong result. Keep the inputs small and check
 the returned values. Use plain English for documents and comments.

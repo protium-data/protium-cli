@@ -4,7 +4,7 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-exclude = ["/data/", "/tests/measurements.rs"]
+exclude = ["/data/**", "!/data/README.md", "/tests/measurements.rs"]
 description = "The program protium: converts, queries and checks .protium files."
 repository = "https://github.com/protium-data/protium-cli"
 

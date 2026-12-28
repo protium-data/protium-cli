@@ -1,5 +1,5 @@
 //! The measurements in `data/`: every value survives, and the files stay small. The package on
-//! crates.io has neither `data/` nor this test.
+//! crates.io omits both Parquet tables and this test.
 
 use std::fs::File;
 use std::path::Path;
